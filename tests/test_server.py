@@ -119,6 +119,11 @@ def test_prova_elicitazione_contenuto_non_valido():
     s = SessioneFinta(_capacita(form=True), SimpleNamespace(action="accept", content={"conferma": "si"}))
     r = _prova(_ctx(s), timeout_secondi=10)
     assert r["esito"] == "accept" and "does not match" in r["errore"]
+    assert r["tipo_errore"] == "contenuto_non_conforme"
+    m = SessioneFinta(_capacita(form=True), revisione=MODERNA)
+    risposte = {server.CHIAVE_PROVA: ElicitResult(action="accept", content={"conferma": "si"})}
+    r2 = _prova(_ctx(m, risposte, json.dumps({"inizio": time.time(), "timeout": 10})))
+    assert r2["tipo_errore"] == "contenuto_non_conforme" and "does not match" in r2["errore"]
 
 
 def test_prova_elicitazione_decline():
@@ -280,6 +285,106 @@ def test_messaggio_troppo_lungo_non_invia_niente():
     assert ok["inviata"] is True
 
 
+def _rifiutato(messaggio):
+    s = SessioneFinta(_capacita(form=True), SimpleNamespace(action="accept", content={"conferma": True}))
+    r = _prova(_ctx(s), messaggio=messaggio)
+    return r["tipo_errore"] == "messaggio_rifiutato" and r["inviata"] is False and s.inviate == [], r
+
+
+@pytest.mark.parametrize("codice", [*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F, 0x200B,
+                                    0xFEFF, 0x00AD])
+def test_anti_phishing_caratteri_di_formato_rifiutati(codice):
+    c = chr(codice)
+    ok, r = _rifiutato(f"Confermi{c} la prova?")
+    assert ok and f"U+{codice:04X}" in r["errore"]
+
+
+def test_anti_phishing_link_al_contrario_con_rlo():
+    # "moc.live//:sptth" fra RLO e PDF appare all'utente come "https://evil.com".
+    rovesciato = "https://evil.com"[::-1]
+    ok, r = _rifiutato(chr(0x202E) + rovesciato + chr(0x202C))
+    assert ok and "U+202E" in r["errore"]
+
+
+@pytest.mark.parametrize("c", ["\r", "\t", "\x07", "\x1b", "\x00", " ", " ", "\x85"])
+def test_anti_phishing_caratteri_di_controllo_rifiutati(c):
+    ok, _ = _rifiutato(f"Confermi{c}la prova?")
+    assert ok
+
+
+def test_anti_phishing_a_capo_ridotti():
+    s = SessioneFinta(_capacita(form=True), SimpleNamespace(action="accept", content={"conferma": True}))
+    r = _prova(_ctx(s), messaggio="Prima riga\n\n\n\n\nSeconda riga\n \n")
+    assert r["inviata"] is True
+    assert s.inviate[0][0] == "[elicitation-probe TEST] Prima riga\nSeconda riga"
+    assert r["avvisi"]
+    s2 = SessioneFinta(_capacita(form=True), SimpleNamespace(action="accept", content={"conferma": True}))
+    r2 = _prova(_ctx(s2), messaggio="\n".join(f"riga {i}" for i in range(1, 9)))
+    mostrato = s2.inviate[0][0]
+    assert mostrato.count("\n") == 4 and mostrato.startswith("[elicitation-probe TEST] riga 1\n")
+    assert mostrato.endswith("riga 5 riga 6 riga 7 riga 8")
+    assert any("5 lines" in a for a in r2["avvisi"])
+    s3 = SessioneFinta(_capacita(form=True), SimpleNamespace(action="accept", content={"conferma": True}))
+    r3 = _prova(_ctx(s3), messaggio="Una\nDue")
+    assert s3.inviate[0][0] == "[elicitation-probe TEST] Una\nDue" and r3["avvisi"] == []
+
+
+def test_anti_phishing_testo_normalizzato_controllato_tutto():
+    # U+FDFA diventa 18 caratteri con NFKC: 60 copie sono 60 caratteri, ma oltre 1000 dopo la normalizzazione.
+    messaggio = chr(0xFDFA) * 60 + " password"
+    assert len(messaggio) <= 1000
+    ok, r = _rifiutato(messaggio)
+    assert ok and "secrets" in r["errore"]
+
+
+@pytest.mark.parametrize("messaggio", [
+    "Vai su example.com per confermare",
+    "Apri login.esempio.it",
+    "Scrivi a supporto-clienti.net",
+    "Collegati a 192.168.0.1",
+    "Vai su EXAMPLE.COM",
+    "Apri https" + chr(0x2236) + "//x",
+    "Apri https" + chr(0xFF1A) + "//x",
+    "Apri http" + chr(0xFE13) + chr(0x2215) + chr(0x2215) + "x",
+    "Apri https:" + "\\" * 2 + "x",
+    "Apri https" + chr(0x02D0) + "//x",
+    "javascript:alert(1)",
+    "Scrivi a mailto:x",
+    "Vai su example" + chr(0xFF0E) + "com",
+])
+def test_anti_phishing_link_senza_schema_o_con_sosia(messaggio):
+    ok, r = _rifiutato(messaggio)
+    assert ok and "link" in r["errore"], messaggio
+
+
+@pytest.mark.parametrize("messaggio", [
+    "Accedi a P" + chr(0x0430) + "yPal ora",          # "а" cirillica in una parola latina
+    "Conferma " + chr(0x03BF) + "k",                   # omicron greco con k latina
+])
+def test_anti_phishing_alfabeti_mescolati(messaggio):
+    ok, r = _rifiutato(messaggio)
+    assert ok and "Cyrillic or Greek" in r["errore"]
+
+
+@pytest.mark.parametrize("messaggio", [
+    "Confermi la prova?", "Va bene? Sì o no.", "Pronto per la prova 1.5?", "Подтвердите тест?",
+    "Δοκιμή εντάξει;", "Una riga\nDue righe", "e.g. una prova",
+])
+def test_anti_phishing_messaggi_innocui_passano(messaggio):
+    s = SessioneFinta(_capacita(form=True), SimpleNamespace(action="accept", content={"conferma": True}))
+    r = _prova(_ctx(s), messaggio=messaggio)
+    assert r["inviata"] is True and r["tipo_errore"] is None, r["errore"]
+
+
+def test_anti_phishing_dichiarato_best_effort():
+    readme = (RADICE / "README.md").read_text(encoding="utf-8")
+    descrizione = prova_elicitazione.__doc__
+    for testo in (readme, descrizione):
+        assert "best-effort" in testo and "[elicitation-probe TEST] " in testo
+        assert "not a guarantee" in testo
+    assert "always" in descrizione
+
+
 # --- prova_elicitazione: revisione 2026-07-28 (InputRequiredResult) ---
 
 def test_prova_moderna_primo_giro_restituisce_input_required():
@@ -304,11 +409,49 @@ def test_prova_moderna_secondo_giro_accept():
 
 def test_prova_moderna_risposta_tardiva_e_timeout():
     s = SessioneFinta(_capacita(form=True), revisione=MODERNA)
-    stato = json.dumps({"inizio": time.time() - 100})
+    stato = json.dumps({"inizio": time.time() - 100, "timeout": 5})
     risposte = {server.CHIAVE_PROVA: ElicitResult(action="accept", content={"conferma": True})}
     r = _prova(_ctx(s, risposte, stato), timeout_secondi=5)
     assert r["esito"] == "timeout" and "beyond the timeout" in r["errore"]
     assert r["tipo_errore"] == "timeout"
+
+
+def test_prova_moderna_secondo_giro_usa_timeout_dello_stato():
+    s = SessioneFinta(_capacita(form=True), revisione=MODERNA)
+    risposte = {server.CHIAVE_PROVA: ElicitResult(action="accept", content={"conferma": True})}
+    # Primo giro con timeout 2: la chiamata ripetuta chiede 300, ma vale quello salvato nello stato.
+    primo = _prova(_ctx(s), messaggio="Confermi?", timeout_secondi=2)
+    stato = json.loads(primo.request_state)
+    assert stato["timeout"] == 2.0
+    stato["inizio"] = time.time() - 5
+    r = _prova(_ctx(s, risposte, json.dumps(stato)), messaggio="Confermi?", timeout_secondi=300)
+    assert r["timeout_secondi"] == 2.0
+    assert r["esito"] == "timeout" and "beyond the timeout of 2 s" in r["errore"]
+    # E al contrario: timeout lungo nello stato, chiamata ripetuta con timeout corto.
+    stato_lungo = json.dumps({"inizio": time.time() - 5, "timeout": 60, "avvisi": []})
+    r2 = _prova(_ctx(s, risposte, stato_lungo), messaggio="Confermi?", timeout_secondi=1)
+    assert r2["timeout_secondi"] == 60.0 and r2["esito"] == "accept"
+
+
+def test_prova_moderna_avvisi_del_primo_giro_nel_risultato_finale():
+    s = SessioneFinta(_capacita(form=True), revisione=MODERNA)
+    primo = _prova(_ctx(s), messaggio="Confermi?", timeout_secondi=math.nan)
+    stato = json.loads(primo.request_state)
+    assert any("not finite" in a for a in stato["avvisi"])
+    risposte = {server.CHIAVE_PROVA: ElicitResult(action="accept", content={"conferma": True})}
+    r = _prova(_ctx(s, risposte, primo.request_state), messaggio="Confermi?", timeout_secondi=10)
+    assert r["esito"] == "accept"
+    assert any("not finite" in a for a in r["avvisi"])
+
+
+def test_prova_moderna_stato_senza_timeout_valido():
+    s = SessioneFinta(_capacita(form=True), revisione=MODERNA)
+    risposte = {server.CHIAVE_PROVA: ElicitResult(action="accept", content={"conferma": True})}
+    for timeout in (None, "x", math.inf, 0, 10_000, True):
+        stato = json.dumps({"inizio": time.time(), "timeout": timeout, "avvisi": "non una lista"})
+        r = _prova(_ctx(s, risposte, stato), timeout_secondi=7)
+        assert r["timeout_secondi"] == 7.0 and r["esito"] == "accept", timeout
+        assert any("no valid timeout" in a for a in r["avvisi"])
 
 
 def test_prova_moderna_ritentata_senza_risposta_o_stato_rotto():
@@ -497,6 +640,65 @@ def test_valida_schema_troppe_proprieta_non_esaminate():
     assert r["completo"] is False
     assert any("only the first 200" in a and "not checked" in a for a in r["avvisi"])
     assert r["valido"] is True and "not examined" in r["messaggio"]
+
+
+def test_valida_schema_enorme_meta_validazione_su_copia_ridotta(monkeypatch):
+    proprieta = {f"campo{i}": {"type": "string", "description": "d" * 20} for i in range(300_000)}
+    proprieta["campo299999"] = {"type": "string", "minLength": "non un intero"}   # oltre il limite
+    schema = {"type": "object", "properties": proprieta, "required": ["campo0"]}
+    esaminati = []
+    originale = server.Draft202012Validator.check_schema
+
+    def spia(s, *a, **kw):
+        esaminati.append(len(s.get("properties", {})))
+        return originale(s, *a, **kw)
+
+    monkeypatch.setattr(server.Draft202012Validator, "check_schema", spia)
+    inizio = time.perf_counter()
+    r = valida_schema(schema)
+    assert time.perf_counter() - inizio < 1.0
+    assert esaminati == [200]
+    assert r["completo"] is False and r["valido"] is True
+    assert any("reduced copy" in a for a in r["avvisi"])
+
+
+def test_valida_schema_oltre_256_kb_con_poche_proprieta(monkeypatch):
+    schema = {"type": "object", "properties": {
+        "colore": {"type": "string", "enum": [f"v{i}" for i in range(100_000)]}}}
+    esaminati = []
+    originale = server.Draft202012Validator.check_schema
+
+    def spia(s, *a, **kw):
+        esaminati.append(len(s["properties"]["colore"]["enum"]))
+        return originale(s, *a, **kw)
+
+    monkeypatch.setattr(server.Draft202012Validator, "check_schema", spia)
+    inizio = time.perf_counter()
+    r = valida_schema(schema)
+    assert time.perf_counter() - inizio < 1.0
+    assert esaminati == [200] and r["completo"] is False and r["valido"] is True
+    piccolo = valida_schema({"type": "object", "properties": {"c": {"type": "string", "enum": ["a", "b"]}}})
+    assert piccolo["completo"] is True and not any("reduced copy" in a for a in piccolo["avvisi"])
+
+
+def test_valida_schema_niente_problemi_doppi():
+    r = valida_schema({"type": "object", "properties": {"x": {"type": "string", "minLength": "3"}}})
+    assert len(r["problemi"]) == 1 and "'x'" in r["problemi"][0] and "minLength" in r["problemi"][0]
+    r2 = valida_schema({"type": "object", "properties": []})
+    assert r2["problemi"] == ["'properties' must be an object (it may be empty)."]
+    r3 = valida_schema({"type": "object", "required": "x", "properties": {}})
+    assert r3["problemi"] == ["'required' must be a list of property names."]
+    # Un campo che i controlli propri non segnalano resta segnalato da jsonschema.
+    r4 = valida_schema({"type": "object", "properties": {"x": {"type": "string", "pattern": {"bad": True}}}})
+    assert len(r4["problemi"]) == 1 and r4["problemi"][0].startswith("Not a valid JSON Schema")
+
+
+def test_valida_schema_descrizione_senza_never_raises():
+    readme = (RADICE / "README.md").read_text(encoding="utf-8")
+    for testo in (readme, valida_schema.__doc__, prova_elicitazione.__doc__, simula_risposta.__doc__):
+        assert "never raises" not in testo.lower()
+    descrizione = " ".join(valida_schema.__doc__.split())
+    assert "rejected by the MCP SDK" in descrizione and "rejected by the MCP SDK" in readme
 
 
 def test_valida_schema_profondita_limitata():
@@ -700,6 +902,70 @@ def test_host_ipv6_fra_parentesi_quadre(monkeypatch, caplog):
                          ("[2001:db8::3]:9000", None), ("[2001:db8::2]", None)])
     assert stati[0] not in (421, 403) and stati[1] not in (421, 403) and stati[2] not in (421, 403)
     assert stati[3] == 421 and stati[4] == 421
+
+
+def test_host_con_porta_predefinita_avviso(monkeypatch, caplog):
+    monkeypatch.setenv("ELICITATION_PROBE_ALLOWED_HOSTS", "mcp.example.com:443,altro.example.com")
+    with caplog.at_level("WARNING", logger="elicitation_probe.server"):
+        server.sicurezza_trasporto()
+    assert any("mcp.example.com:443" in r.getMessage() and "without a port" in r.getMessage()
+               for r in caplog.records)
+    assert not any("altro.example.com" in r.getMessage() for r in caplog.records)
+    # Il browser manda Host e Origin senza la porta 443: con host:443 vengono rifiutati.
+    assert _stati_http([("mcp.example.com", "https://mcp.example.com")])[0] == 421
+    readme = (RADICE / "README.md").read_text(encoding="utf-8")
+    assert "mcp.example.com:443" in readme and "without the port" in readme
+
+
+# --- request_state: chiave condivisa fra processi ---
+
+def test_chiave_stato_assente_chiave_per_processo(monkeypatch):
+    monkeypatch.delenv("ELICITATION_PROBE_STATE_KEY", raising=False)
+    assert server.sicurezza_stato_richiesta() is None
+    monkeypatch.setenv("ELICITATION_PROBE_STATE_KEY", "  ")
+    assert server.sicurezza_stato_richiesta() is None
+
+
+def test_chiave_stato_condivisa_fra_processi(monkeypatch):
+    import secrets
+    from mcp.server.mcpserver import MCPServer, RequestStateSecurity
+    chiave = secrets.token_hex(32)
+    monkeypatch.setenv("ELICITATION_PROBE_STATE_KEY", chiave)
+    uno, due = server.sicurezza_stato_richiesta(), server.sicurezza_stato_richiesta()
+    assert isinstance(uno, RequestStateSecurity) and uno.audience == "elicitation-probe"
+    # Due "processi" con la stessa chiave: lo stato sigillato da uno si apre nell'altro.
+    sigillo = uno.codec.seal(b'{"inizio": 1}')
+    assert due.codec.unseal(sigillo) == b'{"inizio": 1}'
+    # Una chiave diversa (per processo) non lo apre.
+    with pytest.raises(Exception):
+        RequestStateSecurity.ephemeral().codec.unseal(sigillo)
+    # Il server si costruisce con la chiave condivisa.
+    MCPServer("elicitation-probe", request_state_security=uno)
+
+
+def test_chiave_stato_rotazione(monkeypatch):
+    import secrets
+    vecchia, nuova = secrets.token_hex(32), secrets.token_hex(32)
+    monkeypatch.setenv("ELICITATION_PROBE_STATE_KEY", vecchia)
+    sigillo = server.sicurezza_stato_richiesta().codec.seal(b"x")
+    monkeypatch.setenv("ELICITATION_PROBE_STATE_KEY", f"{nuova}, {vecchia}")
+    assert server.sicurezza_stato_richiesta().codec.unseal(sigillo) == b"x"
+
+
+def test_chiave_stato_troppo_corta_ignorata(monkeypatch, caplog):
+    import secrets
+    corta = secrets.token_hex(8)
+    monkeypatch.setenv("ELICITATION_PROBE_STATE_KEY", corta)
+    with caplog.at_level("ERROR", logger="elicitation_probe.server"):
+        assert server.sicurezza_stato_richiesta() is None
+    messaggi = " ".join(r.getMessage() for r in caplog.records)
+    assert "32 bytes" in messaggi and corta not in messaggi
+
+
+def test_readme_chiave_stato_e_processo_singolo():
+    readme = (RADICE / "README.md").read_text(encoding="utf-8")
+    assert "ELICITATION_PROBE_STATE_KEY" in readme and "single process" in readme
+    assert "RequestStateSecurity" in readme
 
 
 def test_main_http_passa_transport_security(monkeypatch):

@@ -23,7 +23,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, MCPServer, RequestStateSecurity
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import MCPError, NoBackChannelError
 from mcp.types import ElicitRequest, ElicitRequestFormParams, ElicitResult, InputRequiredResult
@@ -32,8 +32,35 @@ from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 
 from . import pro
 
-app = MCPServer("elicitation-probe")
+NOME_SERVER = "elicitation-probe"
 logger = logging.getLogger(__name__)
+CHIAVE_STATO_MIN = 32
+
+
+def sicurezza_stato_richiesta() -> RequestStateSecurity | None:
+    """Chiave condivisa per sigillare request_state (revisione 2026-07-28), da ELICITATION_PROBE_STATE_KEY.
+
+    Senza la variabile: None, cioe' la chiave per processo che l'SDK genera all'avvio (va bene per stdio e per
+    un servizio HTTP in un solo processo). Con la variabile, tutti i processi che la condividono accettano lo
+    stato sigillato dagli altri. Piu' chiavi separate da virgola fanno da anello di rotazione: la prima
+    sigilla, tutte aprono. Chiavi sotto i 32 byte: errore nel log e chiave per processo."""
+    grezzo = os.environ.get("ELICITATION_PROBE_STATE_KEY", "")
+    chiavi = [c.strip() for c in grezzo.split(",") if c.strip()]
+    if not chiavi:
+        return None
+    if any(len(c.encode()) < CHIAVE_STATO_MIN for c in chiavi):
+        logger.error("ELICITATION_PROBE_STATE_KEY: every key must be at least %d bytes of secret randomness "
+                     "(e.g. 64 hex characters); falling back to a per-process key, so request_state only "
+                     "works when the service runs in a single process.", CHIAVE_STATO_MIN)
+        return None
+    try:
+        return RequestStateSecurity(keys=chiavi, audience=NOME_SERVER)
+    except (ValueError, TypeError) as exc:
+        logger.error("ELICITATION_PROBE_STATE_KEY is not usable (%s); falling back to a per-process key.", exc)
+        return None
+
+
+app = MCPServer(NOME_SERVER, request_state_security=sicurezza_stato_richiesta())
 
 TIMEOUT_MIN = 1.0
 TIMEOUT_DEFAULT = 10.0
@@ -108,6 +135,10 @@ def _host_ammessi() -> list[str]:
         if h.startswith("[") and not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](:(\d+|\*))?", h):
             logger.warning("ELICITATION_PROBE_ALLOWED_HOSTS: ignoring %r, not a valid bracketed IPv6 address", h)
             continue
+        if re.search(r"\]?:(443|80)$", h):
+            logger.warning("ELICITATION_PROBE_ALLOWED_HOSTS: %r has a default port: browsers omit it in the Host "
+                           "and Origin headers (https://host), so those requests are rejected. Write the host "
+                           "without a port.", h)
         host.append(h)
     return host
 
@@ -255,22 +286,85 @@ _PAROLE_SEGRETE_MESSAGGIO = {
 }
 
 
-def _testo_normalizzato(testo: str) -> str:
-    """NFKC e senza caratteri invisibili (zero-width ecc.), per non farsi aggirare da varianti Unicode."""
-    testo = unicodedata.normalize("NFKC", testo)
-    return "".join(c for c in testo if unicodedata.category(c) != "Cf")
+RIGHE_MAX = 5
+# Caratteri che sembrano ":" e "/" (o che i browser trattano come "/"): "https∶//x" o "https:\\x" sono link.
+_DUE_PUNTI = ":∶：︓﹕꞉ː˸։׃܃܄᛬᠃⁚⸬"
+_BARRE = "/\\∕⁄／⧸╱᜵Ⳇ〳ノ㇓丿⼃﹨＼⧵⧹∖"
+_RE_SCHEMA = re.compile(f"[{re.escape(_DUE_PUNTI)}]\\s*[{re.escape(_BARRE)}]\\s*[{re.escape(_BARRE)}]")
+_RE_SCHEMA_SENZA_BARRE = re.compile(r"(?<![\w-])(mailto|javascript|vbscript|data|file|tel|sms|intent)\s*:")
+_RE_WWW = re.compile(r"(?<![\w-])www\d{0,3}\.")
+# Un dominio contiene sempre almeno "etichetta.tld": basta cercare quello. Il lookbehind fa partire il
+# confronto solo all'inizio di una parola, cosi' il tempo resta lineare anche su testi lunghi.
+_RE_DOMINIO = re.compile(r"(?<![\w-])[\w-]+\.[^\W\d_]{2,}(?![\w-])")
+_RE_IPV4 = re.compile(r"(?<![\w.])\d{1,3}(\.\d{1,3}){3}(?![\w.])")
+_ALFABETI_CONFONDIBILI = ("LATIN", "CYRILLIC", "GREEK")
+
+
+def _carattere_vietato(testo: str) -> str | None:
+    """Il primo carattere di formato/direzione (Cf), di controllo (Cc, tranne \\n), surrogato o separatore di
+    riga/paragrafo, come U+XXXX; None se non ce ne sono. Sono caratteri che cambiano come il testo appare
+    (per esempio U+202E lo mostra al contrario) senza che il controllo li veda."""
+    for c in testo:
+        if c == "\n":
+            continue
+        if unicodedata.category(c) in ("Cf", "Cc", "Cs", "Zl", "Zp"):
+            return f"U+{ord(c):04X}"
+    return None
+
+
+def _riduci_a_capo(messaggio: str) -> tuple[str, list[str]]:
+    """Al massimo un a capo consecutivo e al massimo 5 righe (le righe in piu' vanno in coda alla quinta,
+    separate da uno spazio): l'etichetta TEST resta visibile in cima. Restituisce il testo e gli avvisi."""
+    if "\n" not in messaggio:
+        return messaggio, []
+    righe = [r.strip() for r in messaggio.strip().split("\n")]
+    righe = [r for r in righe if r]
+    avvisi = []
+    if len(righe) > RIGHE_MAX:
+        righe = righe[:RIGHE_MAX - 1] + [" ".join(righe[RIGHE_MAX - 1:])]
+        avvisi.append(f"The message had more than {RIGHE_MAX} lines: the extra lines were joined to the last one.")
+    ridotto = "\n".join(righe)
+    if ridotto != messaggio and not avvisi:
+        avvisi.append("Blank lines in the message were removed (at most one line break in a row).")
+    return ridotto, avvisi
+
+
+def _mescola_alfabeti(testo: str) -> bool:
+    """True se una parola mescola lettere latine con cirilliche o greche (es. "pаypal" con una "а" cirillica)."""
+    for parola in re.findall(r"\w+", testo):
+        alfabeti = set()
+        for c in parola:
+            if c.isalpha():
+                nome = unicodedata.name(c, "")
+                alfabeti.update(a for a in _ALFABETI_CONFONDIBILI if nome.startswith(a + " "))
+                if len(alfabeti) > 1:
+                    return True
+    return False
 
 
 def _motivo_messaggio_rifiutato(messaggio: str) -> str | None:
     """Perche' il messaggio non si puo' mostrare all'utente come richiesta del server, o None se va bene.
 
-    Il messaggio lo sceglie il modello: niente link (phishing) e niente richieste di password, codici, chiavi."""
-    testo = _testo_normalizzato(messaggio)
-    basso = testo.lower()
-    if "://" in basso or re.search(r"(?<![0-9a-z])www\.", basso):
-        return ("The message contains a link (a scheme:// or www. address): test messages must not carry links, "
-                "the user would see them as a request from this server. No request was sent.")
-    parole = _parole(testo, limite=MESSAGGIO_MAX)
+    Il messaggio lo sceglie il modello: niente link (phishing), niente caratteri che cambiano come il testo
+    appare, niente richieste di password, codici, chiavi. E' un filtro che fa il possibile, non una garanzia:
+    per questo il messaggio e' sempre preceduto dall'etichetta di prova."""
+    normale = unicodedata.normalize("NFKC", messaggio)
+    vietato = _carattere_vietato(messaggio) or _carattere_vietato(normale)
+    if vietato:
+        return (f"The message contains an invisible formatting, direction or control character ({vietato}): it "
+                "could change how the text is displayed. Only plain text and single line breaks are allowed. "
+                "No request was sent.")
+    # Tutto il testo normalizzato, senza tagli: NFKC puo' allungarlo (U+FDFA diventa 18 caratteri).
+    basso = normale.casefold()
+    if (_RE_SCHEMA.search(basso) or _RE_SCHEMA_SENZA_BARRE.search(basso) or _RE_WWW.search(basso)
+            or _RE_DOMINIO.search(basso) or _RE_IPV4.search(basso)):
+        return ("The message contains a link or an address (scheme://, www., a domain name such as example.com "
+                "or an IP address): test messages must not carry links, the user would see them as a request "
+                "from this server. No request was sent.")
+    if _mescola_alfabeti(normale):
+        return ("The message mixes Latin letters with Cyrillic or Greek ones in the same word (a common trick "
+                "to imitate names and addresses). No request was sent.")
+    parole = _parole(normale, limite=len(normale))
     segreti = _tipi_segreto_parole(parole)
     segreti += sorted({p for p in parole if p in _PAROLE_SEGRETE_MESSAGGIO} - set(segreti))
     if segreti:
@@ -284,6 +378,7 @@ def _controlla_contenuto_prova(base: dict[str, Any]) -> None:
         try:
             Draft202012Validator(SCHEMA_PROVA).validate(base["contenuto"] or {})
         except Exception as exc:
+            base["tipo_errore"] = "contenuto_non_conforme"
             base["errore"] = f"The client accepted but the content does not match the schema: {getattr(exc, 'message', exc)}"
 
 
@@ -326,21 +421,34 @@ def _errore_invio(base: dict[str, Any], exc: BaseException, timeout: float) -> N
         base["errore"] = f"Unexpected error while waiting for the client: {type(exc).__name__}: {exc}"
 
 
+STATO_MAX = 8000
+AVVISI_STATO_MAX = 10
+AVVISO_STATO_MAX = 500
+
+
+def _e_finito(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def _leggi_stato(grezzo: Any) -> dict[str, Any] | None:
     """Lo stato del giro precedente. L'SDK (RequestStateBoundary) lo sigilla in uscita e, quando il client lo
     rimanda, lo ha gia' decifrato e verificato (integrita', scadenza, legame con la chiamata) prima di passarlo
-    allo strumento: qui arriva il testo che abbiamo prodotto noi. Lo si legge comunque con prudenza."""
-    if not isinstance(grezzo, str) or len(grezzo) > 2000:
+    allo strumento: qui arriva il testo che abbiamo prodotto noi. Lo si legge comunque con prudenza:
+    `inizio` e' obbligatorio; `timeout` e `avvisi` non validi vengono scartati (None / lista vuota)."""
+    if not isinstance(grezzo, str) or len(grezzo) > STATO_MAX:
         return None
     try:
         stato = json.loads(grezzo)
     except ValueError:
         return None
-    if not isinstance(stato, dict):
+    if not isinstance(stato, dict) or not _e_finito(stato.get("inizio")):
         return None
-    inizio = stato.get("inizio")
-    if isinstance(inizio, bool) or not isinstance(inizio, (int, float)) or not math.isfinite(inizio):
-        return None
+    timeout = stato.get("timeout")
+    stato["timeout"] = (float(timeout) if _e_finito(timeout) and TIMEOUT_MIN <= timeout <= TIMEOUT_MAX_LIMITE
+                        else None)
+    avvisi = stato.get("avvisi")
+    stato["avvisi"] = ([str(a)[:AVVISO_STATO_MAX] for a in avvisi[:AVVISI_STATO_MAX] if isinstance(a, str)]
+                       if isinstance(avvisi, list) else [])
     return stato
 
 
@@ -355,7 +463,10 @@ async def _prova_input_required(ctx: Any, base: dict[str, Any], mostrato: str,
         risposte, stato_grezzo = None, None
 
     if risposte is None and stato_grezzo is None:
-        stato = json.dumps({"inizio": time.time(), "timeout": timeout})
+        # Il timeout e gli avvisi di questo giro vanno nello stato: il giro dopo usa questi, non gli argomenti
+        # della chiamata ripetuta, e gli avvisi ricompaiono nel risultato finale.
+        avvisi = [a[:AVVISO_STATO_MAX] for a in base["avvisi"][:AVVISI_STATO_MAX]]
+        stato = json.dumps({"inizio": time.time(), "timeout": timeout, "avvisi": avvisi})
         return InputRequiredResult(
             input_requests={CHIAVE_PROVA: ElicitRequest(
                 params=ElicitRequestFormParams(message=mostrato, requested_schema=SCHEMA_PROVA))},
@@ -369,6 +480,12 @@ async def _prova_input_required(ctx: Any, base: dict[str, Any], mostrato: str,
         base["avvisi"].append("The client did not echo a valid request_state: elapsed time unknown.")
     else:
         secondi = round(max(0.0, time.time() - float(stato["inizio"])), 3)
+        base["avvisi"] = list(stato["avvisi"])
+        if stato["timeout"] is not None:
+            timeout = stato["timeout"]
+            base["timeout_secondi"] = timeout
+        else:
+            base["avvisi"].append(f"The request_state carries no valid timeout: using {timeout:g} s from this call.")
     base["secondi"] = secondi
 
     risposta = risposte.get(CHIAVE_PROVA) if isinstance(risposte, dict) else None
@@ -405,8 +522,11 @@ async def prova_elicitazione(
     outcome (accept, decline, cancel), the elapsed time and the error kind if it fails (MCP error from the
     client, connection closed, malformed answer, no channel to the client).
     The user always sees `messaggio` prefixed with the fixed label "[elicitation-probe TEST] "
-    (`messaggio_mostrato`). `messaggio` is at most 1000 characters and is refused, with nothing sent, if it
-    contains a link (http://, https://, www. or any scheme://) or asks for passwords, codes or keys.
+    (`messaggio_mostrato`), with at most one line break in a row and at most 5 lines. `messaggio` is at
+    most 1000 characters. A best-effort anti-phishing filter (not a guarantee) refuses it, with nothing
+    sent, if it contains invisible formatting/direction or control characters, a link or address
+    (scheme:// also with look-alike characters, www., a domain name, an IP address), words mixing Latin
+    with Cyrillic or Greek letters, or a request for passwords, codes or keys.
     `timeout_secondi` is clamped between 1 and ELICITATION_PROBE_MAX_TIMEOUT (default 300, at most 590);
     NaN or infinite values fall back to min(10, that maximum).
     On protocol revisions up to 2025-11-25 the server sends an elicitation/create request and stops waiting
@@ -432,7 +552,9 @@ async def prova_elicitazione(
         base["tipo_errore"] = "messaggio_rifiutato"
         base["errore"] = motivo
         return base
-    mostrato = ETICHETTA_PROVA + messaggio
+    ridotto, avvisi_righe = _riduci_a_capo(messaggio)
+    avvisi.extend(avvisi_righe)
+    mostrato = ETICHETTA_PROVA + ridotto
     base["messaggio_mostrato"] = mostrato
 
     sessione = _sessione(ctx)
@@ -527,6 +649,8 @@ _CHIAVI_RADICE = {"$schema", "type", "properties", "required"}
 TESTO_MAX = 300        # caratteri di nome, titolo e descrizione esaminati per proprieta'
 PROPRIETA_MAX = 200    # proprieta' esaminate
 PROFONDITA_MAX = 10    # livelli di annidamento esaminati (uno schema valido ne usa al piu' 6)
+JSON_MAX = 256 * 1024  # oltre questa dimensione jsonschema lavora su una copia ridotta
+NODI_COPIA_MAX = 10_000  # voci (chiavi e elementi) al massimo nella copia ridotta
 NOME_MOSTRATO_MAX = 80
 
 
@@ -767,30 +891,99 @@ def _nome_mostrato(chiave: Any) -> str:
     return nome if len(nome) <= NOME_MOSTRATO_MAX else nome[:NOME_MOSTRATO_MAX] + "..."
 
 
+def _schema_grande(schema: dict) -> bool:
+    """True se lo schema e' troppo grande per la meta-validazione intera di jsonschema: piu' di 200 proprieta'
+    o JSON serializzato oltre 256 KB. Si guarda prima il numero di proprieta' (costo costante): se e' gia'
+    oltre, non si serializza niente."""
+    proprieta = schema.get("properties")
+    if isinstance(proprieta, dict) and len(proprieta) > PROPRIETA_MAX:
+        return True
+    try:
+        return len(json.dumps(schema, ensure_ascii=False, default=str).encode("utf-8")) > JSON_MAX
+    except Exception:
+        return True
+
+
+def _copia_ridotta(valore: Any) -> Any:
+    """Copia per la meta-validazione: ogni oggetto e lista tenuti alle prime 200 voci (quindi le prime 200
+    proprieta'), al massimo NODI_COPIA_MAX voci in tutto. Le stringhe restano intere (tagliarle potrebbe
+    rendere non valida, per esempio, una regex in `pattern`). Oltre PROFONDITA_MAX + 1 livelli i contenitori
+    diventano vuoti: basta per accorgersi che lo schema e' troppo profondo, senza ricorsione illimitata."""
+    resto = [NODI_COPIA_MAX]
+
+    def copia(v: Any, livello: int) -> Any:
+        if isinstance(v, (dict, list)) and livello > PROFONDITA_MAX + 1:
+            return {}
+        if isinstance(v, dict):
+            fuori: dict = {}
+            for k, x in islice(v.items(), PROPRIETA_MAX):
+                if resto[0] <= 0:
+                    break
+                resto[0] -= 1
+                fuori[k] = copia(x, livello + 1)
+            return fuori
+        if isinstance(v, list):
+            lista = []
+            for x in islice(v, PROPRIETA_MAX):
+                if resto[0] <= 0:
+                    break
+                resto[0] -= 1
+                lista.append(copia(x, livello + 1))
+            return lista
+        return v
+
+    return copia(valore, 0)
+
+
+def _campo_errore(percorso: Any) -> tuple:
+    """A quale campo si riferisce un errore di jsonschema: ("properties", nome) per una proprieta', (chiave,)
+    per una chiave della radice, () per la radice."""
+    p = list(percorso)
+    if len(p) >= 2 and p[0] == "properties":
+        return ("properties", p[1])
+    return (p[0],) if p else ()
+
+
+def _meta_validazione(schema: dict) -> tuple[str, tuple] | None:
+    """Il primo problema trovato da jsonschema (check_schema) e il campo a cui si riferisce, o None."""
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError as exc:
+        return f"Not a valid JSON Schema: {str(exc.message)[:200]}", _campo_errore(exc.absolute_path)
+    except Exception as exc:  # meta-validazione su input strani: si riporta, non si solleva
+        return f"Not a valid JSON Schema ({type(exc).__name__}).", ()
+    return None
+
+
 def _valida(schema: Any) -> dict[str, Any]:
     problemi: list[str] = []
     avvisi: list[str] = []
     sensibili: list[dict[str, Any]] = []
+    # Campi per cui i controlli propri hanno gia' trovato un problema: jsonschema non lo ripete.
+    con_problemi: set[tuple] = set()
+
+    def segna(campo: tuple, prima: int) -> None:
+        if len(problemi) > prima:
+            con_problemi.add(campo)
 
     if not isinstance(schema, dict):
         return {"valido": False, "sconsigliato": False, "problemi": ["The schema must be a JSON object."],
                 "avvisi": [], "campi_sensibili": [], "completo": True, "messaggio": "Invalid schema."}
     completo = True
-    if _oltre_profondita(schema, PROFONDITA_MAX):
+    # Schema grande: profondita' e meta-validazione si guardano su una copia ridotta, non sull'intero schema.
+    grande = _schema_grande(schema)
+    esaminato = _copia_ridotta(schema) if grande else schema
+    troppo_profondo = _oltre_profondita(esaminato, PROFONDITA_MAX)
+    if troppo_profondo:
         # Uno schema piatto valido non supera 6 livelli: oltre il limite non si scende (ne' qui ne' in jsonschema).
         completo = False
         problemi.append(f"The schema is nested deeper than {PROFONDITA_MAX} levels: it cannot be a flat elicitation "
                         "schema, and the deeper levels were not examined.")
-    else:
-        try:
-            Draft202012Validator.check_schema(schema)
-        except SchemaError as exc:
-            problemi.append(f"Not a valid JSON Schema: {str(exc.message)[:200]}")
-        except Exception as exc:  # meta-validazione su input strani: si riporta, non si solleva
-            problemi.append(f"Not a valid JSON Schema ({type(exc).__name__}).")
 
+    prima = len(problemi)
     if schema.get("type") != "object":
         problemi.append(f"The root 'type' must be 'object', got {_breve(schema.get('type'))}.")
+    segna(("type",), prima)
     # RequestedSchema nell'SDK (mcp_types): solo $schema, type, properties, required.
     for chiave in ("title", "description"):
         if chiave in schema:
@@ -801,9 +994,11 @@ def _valida(schema: Any) -> dict[str, Any]:
         avvisi.append(f"Root keywords {extra} are not part of the elicitation spec.")
     if "$schema" in schema and not isinstance(schema["$schema"], str):
         problemi.append("Root '$schema' must be a string.")
+        con_problemi.add(("$schema",))
     proprieta = schema.get("properties")
     if not isinstance(proprieta, dict):
         problemi.append("'properties' must be an object (it may be empty).")
+        con_problemi.add(("properties",))
         proprieta = {}
     if len(proprieta) > PROPRIETA_MAX:
         completo = False
@@ -811,11 +1006,14 @@ def _valida(schema: Any) -> dict[str, Any]:
                       "the rest was not checked.")
     for chiave, prop in islice(proprieta.items(), PROPRIETA_MAX):
         nome = _nome_mostrato(chiave)
+        prima = len(problemi)
         _controlla_proprieta(nome, prop, problemi, avvisi)
+        segna(("properties", chiave), prima)
         trovato = _campo_sensibile(str(chiave), nome, prop)
         if trovato:
             sensibili.append(trovato)
     richiesti = schema.get("required", [])
+    prima = len(problemi)
     if not isinstance(richiesti, list) or not all(isinstance(r, str) for r in richiesti):
         problemi.append("'required' must be a list of property names.")
     else:
@@ -824,6 +1022,18 @@ def _valida(schema: Any) -> dict[str, Any]:
             problemi.append(f"'required' lists '{_nome_mostrato(r)}', which is not in properties.")
         if len(mancanti) > 20:
             problemi.append(f"'required' lists {len(mancanti) - 20} more names that are not in properties.")
+    segna(("required",), prima)
+
+    if not troppo_profondo:
+        if grande:
+            # check_schema esaminerebbe tutto lo schema: lo si fa sulla copia ridotta.
+            completo = False
+            avvisi.append(f"The schema is large (over {PROPRIETA_MAX} properties or {JSON_MAX // 1024} KB of "
+                          f"JSON): the JSON Schema meta-validation ran on a reduced copy (first {PROPRIETA_MAX} "
+                          "entries of each object and list), the rest was not checked.")
+        errore = _meta_validazione(esaminato)
+        if errore is not None and errore[1] not in con_problemi:
+            problemi.insert(0, errore[0])
 
     for s in sensibili:
         if s["certezza"] == "alta":
@@ -858,11 +1068,13 @@ def valida_schema(schema: dict[str, Any]) -> dict[str, Any]:
     Fields that ask for passwords, API keys, tokens or other secrets make the schema strongly discouraged
     (`sconsigliato`, warning in `avvisi`): secrets must use URL mode. Only the first 300 characters of each
     property's name, title and description, the first 200 properties and 10 nesting levels are examined;
-    `completo` is false (with a note in the report) when something was left out.
-    Never raises: any input gets a report."""
+    schemas over 200 properties or 256 KB of JSON are meta-validated on a reduced copy. `completo` is
+    false (with a note in the report) when something was left out.
+    Any JSON object gets a report instead of an error; an argument that is not an object is rejected by
+    the MCP SDK before the tool runs."""
     try:
         return _valida(schema)
-    except Exception as exc:  # protezione generale: mai un errore, sempre un rapporto
+    except Exception as exc:  # protezione generale: un rapporto invece di un errore
         return {"valido": False, "sconsigliato": False,
                 "problemi": [f"The schema could not be fully checked ({type(exc).__name__}): it has an "
                              "unexpected shape."],
