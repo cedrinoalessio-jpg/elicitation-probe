@@ -1,20 +1,30 @@
 # elicitation-probe
 
-A test-bench MCP server for **elicitation**. It tells you whether the connected client supports elicitation,
-probes it with a real request and a timeout, checks that request schemas follow the MCP spec (flat primitive
-fields only) and do not ask for secrets, and simulates the accept, decline, cancel and timeout outcomes so you
-can test how a server handles each one.
+A test-bench MCP server for **elicitation**. It tells you whether the connected client supports elicitation
+and how elicitation travels on the protocol revision it negotiated, probes it with a real request and a
+timeout, checks that request schemas follow the MCP spec (flat primitive fields only) and do not ask for
+secrets, and simulates the accept, decline, cancel and timeout outcomes so you can test how a server handles
+each one.
 
 Works offline: no network, account or API key needed.
+
+## How elicitation travels
+
+- **Protocol revisions up to 2025-11-25** (initialize handshake): the server sends the client an
+  `elicitation/create` request and waits for the answer (`modalita_elicitazione: "richiesta dal server"`).
+- **Protocol revision 2026-07-28**: the server cannot send requests to the client. The tool returns an
+  `InputRequiredResult` carrying the question; the client asks the user and retries the tool call with the
+  answer (`modalita_elicitazione: "InputRequiredResult (2026-07-28)"`). A client that hangs here does not
+  handle `InputRequiredResult`. `prova_elicitazione` exercises both paths.
 
 ## Tools
 
 | Tool | What it does | Example arguments |
 |------|--------------|-------------------|
-| `controlla_client` | Tells whether the connected client declared the elicitation capability (form and/or url mode), which protocol revision it negotiated and the client name/version. Sends nothing to the client. | `{}` |
-| `prova_elicitazione` | Sends the client a real form-mode test request (one boolean field) and reports the outcome (`accept`, `decline`, `cancel`) and the elapsed time. If the client does not answer it stops at the timeout with a clear error. Nothing is sent if the client did not declare form elicitation. | `{"messaggio": "Confermi la prova?", "timeout_secondi": 10}` |
-| `valida_schema` | Checks a `requestedSchema`: root `object`, only flat primitive properties (string with `email`/`uri`/`date`/`date-time` format, number, integer, boolean, enums, multi-select arrays), no nesting or `$ref`, consistent `required`. Flags fields that ask for passwords, API keys, tokens or other secrets (these must use URL mode). | `{"schema": {"type": "object", "properties": {"api_key": {"type": "string"}}}}` |
-| `simula_risposta` | Returns a fake `accept`, `decline`, `cancel` or `timeout` result (wire format, or the timeout error) plus advice on how a well-behaved server should handle it. Optional `contenuto` sets the accepted data. | `{"esito": "decline"}` |
+| `controlla_client` | Tells whether the connected client declared the elicitation capability (form and/or url mode), which protocol revision it negotiated, how elicitation travels on it (`modalita_elicitazione`) and the client name/version. Sends nothing to the client. | `{}` |
+| `prova_elicitazione` | Sends the client a real form-mode test request (one boolean field) and reports the outcome (`accept`, `decline`, `cancel`), the elapsed time and, on failure, the error kind (`tipo_errore`: MCP error from the client with its code, connection closed, malformed answer, no channel to the client, timeout). `messaggio` is at most 1000 characters. `timeout_secondi` is clamped between 1 and `ELICITATION_PROBE_MAX_TIMEOUT`; NaN or infinite values fall back to 10 with a warning in `avvisi`. On 2026-07-28 the server cannot wait for the client, so an answer that arrives after the timeout is reported as `timeout`. Nothing is sent if the client did not declare form elicitation. | `{"messaggio": "Confermi la prova?", "timeout_secondi": 10}` |
+| `valida_schema` | Checks a `requestedSchema`: root `object`, only flat primitive properties (string with `email`/`uri`/`date`/`date-time` format, number, integer, boolean, `enum`/`oneOf` single-select, multi-select arrays), no nesting, `$ref` or `anyOf`, well-typed keywords, consistent `required`. Never raises: any JSON gets a report. Fields asking for passwords, API keys, tokens or other secrets (whole-word match, so `max_tokens` or `secretary` are not flagged) make the schema **strongly discouraged** (`sconsigliato: true`, warning in `avvisi`): secrets must use URL mode. Doubtful matches are reported as warnings only. | `{"schema": {"type": "object", "properties": {"api_key": {"type": "string"}}}}` |
+| `simula_risposta` | Returns a fake `accept`, `decline`, `cancel` or `timeout` result plus advice on how a well-behaved server should handle it. For `accept`, optional `contenuto` sets the data and must be `ElicitResult`-compliant (flat object of strings, numbers, booleans, null or lists of strings), otherwise the tool lists what is wrong. The timeout explains that `-32001` is an internal code of the server's own SDK, not something the client sends. | `{"esito": "decline"}` |
 
 Without a connected MCP session (e.g. when called outside a request), `controlla_client` and
 `prova_elicitazione` return a clear message instead of raising.
@@ -23,7 +33,8 @@ Without a connected MCP session (e.g. when called outside a request), `controlla
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `ELICITATION_PROBE_MAX_TIMEOUT` | `300` | Upper bound, in seconds, for `timeout_secondi` in `prova_elicitazione`. Values below 1 or not numeric fall back to the default. The lower bound is always 1 second. |
+| `ELICITATION_PROBE_MAX_TIMEOUT` | `300` | Upper bound, in seconds, for `timeout_secondi` in `prova_elicitazione`. Values below 1, not numeric or not finite fall back to the default. The lower bound is always 1 second. For a hosted (shared) service use a low value, for example `30`. |
+| `ELICITATION_PROBE_ALLOWED_HOSTS` | empty | Only for `--http`. Comma-separated extra hosts accepted in the `Host`/`Origin` headers, e.g. `mcp.example.com` (also accepts any port and `https://`/`http://` origins for it) or `mcp.example.com:8443`. Empty means local only (`127.0.0.1`, `localhost`, `[::1]`). The server binds to `127.0.0.1` with DNS rebinding protection on, so behind a reverse proxy with a public domain you must list that domain here or requests are rejected. |
 
 ## Run it locally (free)
 
@@ -40,7 +51,11 @@ In Claude Desktop or Cursor, in the MCP servers configuration:
 ```
 
 You can also install it with `pip install elicitation-probe` and run `elicitation-probe` (stdio), or
-`elicitation-probe --http 8000` to serve streamable HTTP on `127.0.0.1:8000/mcp`.
+`elicitation-probe --http 8000` to serve streamable HTTP on `127.0.0.1:8000/mcp`. Behind a reverse proxy:
+
+```bash
+ELICITATION_PROBE_ALLOWED_HOSTS=mcp.example.com ELICITATION_PROBE_MAX_TIMEOUT=30 elicitation-probe --http 8000
+```
 
 ## Hosted service
 

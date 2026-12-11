@@ -1,7 +1,7 @@
 [project]
 name = "elicitation-probe"
 version = "0.1.0"
-description = "Un server da banco di prova per l'elicitazione MCP. Dice se il client connesso la supporta e la mette alla prova con una richiesta vera e un timeout. Controlla che gli schemi rispettino la specifica e"
+description = "Test bench for MCP elicitation: checks client support, probes real requests, validates schemas."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

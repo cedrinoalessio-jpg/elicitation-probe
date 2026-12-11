@@ -1,10 +1,18 @@
 """Server MCP elicitation-probe (SDK ufficiale mcp 2.x: MCPServer e' il vecchio FastMCP).
 
 Banco di prova per l'elicitazione MCP: controlla se il client la supporta, la prova davvero con un timeout,
-valida gli schemi di richiesta e simula gli esiti accept / decline / cancel / timeout."""
+valida gli schemi di richiesta e simula gli esiti accept / decline / cancel / timeout.
+
+Due modi di elicitazione, secondo la revisione del protocollo negoziata:
+- revisioni con handshake (fino a 2025-11-25): il server manda al client una richiesta `elicitation/create`;
+- revisioni moderne (2026-07-28): il server non puo' mandare richieste al client; lo strumento restituisce un
+  `InputRequiredResult` con la domanda e il client ripete la chiamata con la risposta.
+"""
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 import re
 import time
@@ -13,13 +21,28 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.shared.exceptions import MCPError, NoBackChannelError
+from mcp.types import ElicitRequest, ElicitRequestFormParams, ElicitResult, InputRequiredResult
+from mcp.types.jsonrpc import CONNECTION_CLOSED, REQUEST_TIMEOUT
+from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 
 from . import pro
 
 app = MCPServer("elicitation-probe")
 
 TIMEOUT_MIN = 1.0
+TIMEOUT_DEFAULT = 10.0
 TIMEOUT_MAX_DEFAULT = 300.0
+MESSAGGIO_MAX = 1000
+
+# Se lo strumento puo' fare la prova con InputRequiredResult (revisioni moderne). L'SDK 2.3 lo permette:
+# uno strumento di MCPServer puo' restituire un InputRequiredResult e leggere ctx.input_responses al giro dopo.
+INPUT_REQUIRED_SUPPORTATO = True
+
+MODALITA_RICHIESTA = "richiesta dal server"
+CHIAVE_PROVA = "elicitation_probe"
+NESSUNA_SESSIONE = "No MCP session available: run this tool from a connected MCP client."
 
 # Schema della richiesta di prova: un solo campo booleano, valido per la specifica.
 SCHEMA_PROVA: dict[str, Any] = {
@@ -35,29 +58,8 @@ SCHEMA_PROVA: dict[str, Any] = {
     "required": ["conferma"],
 }
 
-# Nomi/titoli/descrizioni che fanno pensare a un segreto. La specifica vieta di chiederli in modalita' form.
-_SENSIBILI = [
-    ("password", re.compile(r"pass(word|wd|phrase|code)?\b|\bpwd\b|parola[\s_-]?d[' ]?ordine", re.I)),
-    ("api key", re.compile(r"api[\s_-]?key|apikey|chiave[\s_-]?api", re.I)),
-    ("token", re.compile(r"token|bearer|\bjwt\b", re.I)),
-    ("secret", re.compile(r"secret|segreto", re.I)),
-    ("private key", re.compile(r"private[\s_-]?key|chiave[\s_-]?privata|\bssh[\s_-]?key", re.I)),
-    ("credential", re.compile(r"credential|credenzial", re.I)),
-    ("access key", re.compile(r"access[\s_-]?key|client[\s_-]?secret", re.I)),
-    ("one-time code", re.compile(r"\botp\b|\b2fa\b|\bmfa\b|\btotp\b", re.I)),
-    ("PIN", re.compile(r"\bpin\b|pin[\s_-]?code", re.I)),
-    ("payment card", re.compile(r"credit[\s_-]?card|card[\s_-]?number|\bcvv\b|\bcvc\b|\biban\b", re.I)),
-    ("national ID", re.compile(r"\bssn\b|social[\s_-]?security|codice[\s_-]?fiscale", re.I)),
-]
 
-_FORMATI_STRINGA = {"email", "uri", "date", "date-time"}
-_CHIAVI_STRINGA = {"type", "title", "description", "minLength", "maxLength", "format", "default",
-                   "enum", "enumNames", "oneOf"}
-_CHIAVI_NUMERO = {"type", "title", "description", "minimum", "maximum", "default"}
-_CHIAVI_BOOLEANO = {"type", "title", "description", "default"}
-_CHIAVI_ARRAY = {"type", "title", "description", "minItems", "maxItems", "items", "default"}
-_CHIAVI_RADICE = {"$schema", "type", "properties", "required", "title", "description"}
-
+# --- configurazione -------------------------------------------------------------------------------------
 
 def _timeout_massimo() -> float:
     """Tetto del timeout, da ELICITATION_PROBE_MAX_TIMEOUT (secondi). Valori non validi: 300."""
@@ -66,8 +68,45 @@ def _timeout_massimo() -> float:
         valore = float(grezzo) if grezzo else TIMEOUT_MAX_DEFAULT
     except ValueError:
         return TIMEOUT_MAX_DEFAULT
-    return valore if valore >= TIMEOUT_MIN else TIMEOUT_MAX_DEFAULT
+    if not math.isfinite(valore) or valore < TIMEOUT_MIN:
+        return TIMEOUT_MAX_DEFAULT
+    return valore
 
+
+def _host_ammessi() -> list[str]:
+    """Host pubblici in piu', da ELICITATION_PROBE_ALLOWED_HOSTS (separati da virgola). Vuota: solo locale."""
+    grezzo = os.environ.get("ELICITATION_PROBE_ALLOWED_HOSTS", "")
+    host = []
+    for pezzo in grezzo.split(","):
+        h = pezzo.strip()
+        if h and h not in host:
+            host.append(h)
+    return host
+
+
+def sicurezza_trasporto() -> TransportSecuritySettings:
+    """Protezione DNS rebinding per l'HTTP: host locali sempre, piu' quelli di ELICITATION_PROBE_ALLOWED_HOSTS.
+
+    Un host senza porta (es. `example.com`) ammette sia `example.com` sia `example.com:<porta>`, e come Origin
+    `https://example.com` e `http://example.com` (anche con porta)."""
+    host = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    origini = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    for h in _host_ammessi():
+        con_porta = re.search(r":(\d+|\*)$", h) is not None and not h.endswith("]")
+        nuovi_host = [h] if con_porta else [h, f"{h}:*"]
+        for n in nuovi_host:
+            if n not in host:
+                host.append(n)
+        for schema in ("https", "http"):
+            for n in nuovi_host:
+                o = f"{schema}://{n}"
+                if o not in origini:
+                    origini.append(o)
+    return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=host,
+                                     allowed_origins=origini)
+
+
+# --- sessione e capacita' -------------------------------------------------------------------------------
 
 def _sessione(ctx: Any) -> Any | None:
     """La sessione del client, o None se lo strumento gira fuori da una richiesta MCP."""
@@ -77,6 +116,26 @@ def _sessione(ctx: Any) -> Any | None:
         return ctx.session
     except (ValueError, AttributeError):
         return None
+
+
+def _revisione(ctx: Any, sessione: Any) -> str | None:
+    revisione = getattr(sessione, "protocol_version", None)
+    if not revisione:
+        try:
+            revisione = getattr(ctx, "protocol_version", None)
+        except Exception:
+            revisione = None
+    return revisione if isinstance(revisione, str) else None
+
+
+def _moderna(revisione: str | None) -> bool:
+    """True se la revisione e' moderna (2026-07-28 e successive note all'SDK): niente richieste dal server."""
+    return revisione in MODERN_PROTOCOL_VERSIONS
+
+
+def _avviso_non_supportato(revisione: str | None) -> str:
+    return (f"client uses protocol revision {revisione}: elicitation goes through InputRequiredResult, "
+            "which this probe cannot exercise yet")
 
 
 def _modi_elicitazione(capacita: Any) -> dict[str, bool]:
@@ -93,8 +152,10 @@ def _modi_elicitazione(capacita: Any) -> dict[str, bool]:
 
 @app.tool()
 def controlla_client(ctx: Context) -> dict[str, Any]:
-    """Tell whether the connected client declared elicitation support (form and/or url mode)
-    and which MCP protocol revision it negotiated. Sends nothing to the client."""
+    """Tell whether the connected client declared elicitation support (form and/or url mode),
+    which MCP protocol revision it negotiated and how elicitation travels on that revision
+    (`modalita_elicitazione`: a server-initiated request, or InputRequiredResult on 2026-07-28).
+    Sends nothing to the client."""
     sessione = _sessione(ctx)
     if sessione is None:
         return {
@@ -103,61 +164,235 @@ def controlla_client(ctx: Context) -> dict[str, Any]:
             "form": False,
             "url": False,
             "revisione_protocollo": None,
+            "modalita_elicitazione": None,
             "client": None,
-            "messaggio": "No MCP session available: run this tool from a connected MCP client.",
+            "messaggio": NESSUNA_SESSIONE,
         }
     capacita = getattr(sessione, "client_capabilities", None)
     modi = _modi_elicitazione(capacita)
-    revisione = getattr(sessione, "protocol_version", None) or getattr(ctx, "protocol_version", None)
+    revisione = _revisione(ctx, sessione)
+    moderna = _moderna(revisione)
+    modalita = f"InputRequiredResult ({revisione})" if moderna else MODALITA_RICHIESTA
     parametri = getattr(sessione, "client_params", None)
     info = getattr(parametri, "client_info", None) if parametri is not None else None
-    client = {"nome": info.name, "versione": info.version} if info is not None else None
+    client = ({"nome": getattr(info, "name", None), "versione": getattr(info, "version", None)}
+              if info is not None else None)
 
     if not modi["dichiarata"]:
-        messaggio = "The client did not declare the elicitation capability: servers must not send elicitation requests."
+        messaggio = ("The client did not declare the elicitation capability: servers must not send "
+                     "elicitation requests.")
     else:
-        attivi = [m for m in ("form", "url") if modi[m]]
-        messaggio = f"The client supports elicitation in mode(s): {', '.join(attivi)}."
+        attivi = ", ".join(m for m in ("form", "url") if modi[m])
+        if moderna and not INPUT_REQUIRED_SUPPORTATO:
+            messaggio = f"The client declared elicitation in mode(s): {attivi}, but {_avviso_non_supportato(revisione)}."
+        elif moderna:
+            messaggio = (f"The client supports elicitation in mode(s): {attivi}. It uses protocol revision "
+                         f"{revisione}: the server cannot send requests, elicitation goes through "
+                         "InputRequiredResult (the client must answer and retry the tool call). A client that "
+                         "hangs here does not handle InputRequiredResult.")
+        else:
+            messaggio = (f"The client supports elicitation in mode(s): {attivi}, through server-initiated "
+                         "elicitation/create requests.")
     return {
         "connesso": True,
         "elicitazione": modi["dichiarata"],
         "form": modi["form"],
         "url": modi["url"],
         "revisione_protocollo": revisione,
+        "modalita_elicitazione": modalita,
         "client": client,
         "messaggio": messaggio,
     }
+
+
+# --- prova_elicitazione ---------------------------------------------------------------------------------
+
+def _normalizza_timeout(valore: Any) -> tuple[float, list[str]]:
+    """Porta timeout_secondi fra 1 e il tetto; valori non numerici o non finiti: 10 s, con un avviso."""
+    massimo = _timeout_massimo()
+    predefinito = min(TIMEOUT_DEFAULT, massimo)
+    try:
+        t = float(valore)
+    except (TypeError, ValueError):
+        return predefinito, [f"timeout_secondi {valore!r} is not a number: using {predefinito:g} s."]
+    if not math.isfinite(t):
+        return predefinito, [f"timeout_secondi {valore!r} is not finite: using the default {predefinito:g} s."]
+    if t < TIMEOUT_MIN:
+        return TIMEOUT_MIN, [f"timeout_secondi {t:g} is below the minimum: using {TIMEOUT_MIN:g} s."]
+    if t > massimo:
+        return massimo, [f"timeout_secondi {t:g} is above the maximum (ELICITATION_PROBE_MAX_TIMEOUT): "
+                         f"using {massimo:g} s."]
+    return t, []
+
+
+def _controlla_contenuto_prova(base: dict[str, Any]) -> None:
+    if base["esito"] == "accept":
+        try:
+            Draft202012Validator(SCHEMA_PROVA).validate(base["contenuto"] or {})
+        except Exception as exc:
+            base["errore"] = f"The client accepted but the content does not match the schema: {getattr(exc, 'message', exc)}"
+
+
+def _e_validazione_pydantic(exc: BaseException) -> bool:
+    return any(c.__name__ == "ValidationError" and c.__module__.startswith("pydantic") for c in type(exc).__mro__)
+
+
+def _e_connessione_chiusa(exc: BaseException) -> bool:
+    nomi = {"ClosedResourceError", "BrokenResourceError", "EndOfStream"}
+    return isinstance(exc, (ConnectionError, EOFError)) or any(c.__name__ in nomi for c in type(exc).__mro__)
+
+
+def _errore_invio(base: dict[str, Any], exc: BaseException, timeout: float) -> None:
+    """Distingue i motivi per cui la richiesta al client non ha dato un risultato."""
+    base["esito"] = "errore"
+    if isinstance(exc, NoBackChannelError):
+        base["tipo_errore"] = "canale_assente"
+        base["errore"] = ("There is no channel to send requests to the client on this connection "
+                          f"(e.g. stateless HTTP): the elicitation could not be delivered. Details: {exc.error.message}")
+    elif isinstance(exc, MCPError) and exc.code == CONNECTION_CLOSED:
+        base["tipo_errore"] = "connessione_chiusa"
+        base["errore"] = "The connection to the client closed before it answered the elicitation."
+    elif isinstance(exc, MCPError) and exc.code == REQUEST_TIMEOUT:
+        base["esito"] = "timeout"
+        base["tipo_errore"] = "timeout"
+        base["errore"] = (f"The client did not answer within {timeout:g} s (the SDK stopped waiting with its "
+                          "internal code -32001).")
+    elif isinstance(exc, MCPError):
+        base["tipo_errore"] = "errore_mcp"
+        base["codice_errore"] = exc.code
+        base["errore"] = f"The client answered with MCP error {exc.code}: {exc.error.message}"
+    elif _e_validazione_pydantic(exc):
+        base["tipo_errore"] = "risposta_malformata"
+        base["errore"] = f"The client answer is not a valid ElicitResult: {exc}"
+    elif _e_connessione_chiusa(exc):
+        base["tipo_errore"] = "connessione_chiusa"
+        base["errore"] = f"The connection to the client closed before it answered: {type(exc).__name__}."
+    else:
+        base["tipo_errore"] = "errore_inatteso"
+        base["errore"] = f"Unexpected error while waiting for the client: {type(exc).__name__}: {exc}"
+
+
+def _leggi_stato(grezzo: Any) -> dict[str, Any] | None:
+    """Lo stato che il client rimanda indietro (opaco per lui, ma non fidato): solo se ben formato."""
+    if not isinstance(grezzo, str) or len(grezzo) > 2000:
+        return None
+    try:
+        stato = json.loads(grezzo)
+    except ValueError:
+        return None
+    if not isinstance(stato, dict):
+        return None
+    inizio = stato.get("inizio")
+    if isinstance(inizio, bool) or not isinstance(inizio, (int, float)) or not math.isfinite(inizio):
+        return None
+    return stato
+
+
+async def _prova_input_required(ctx: Any, base: dict[str, Any], messaggio: str,
+                                timeout: float) -> dict[str, Any] | InputRequiredResult:
+    """Revisione moderna: primo giro restituisce InputRequiredResult, il giro dopo legge la risposta."""
+    base["modalita_elicitazione"] = f"InputRequiredResult ({base['revisione_protocollo']})"
+    try:
+        risposte = getattr(ctx, "input_responses", None)
+        stato_grezzo = getattr(ctx, "request_state", None)
+    except Exception:
+        risposte, stato_grezzo = None, None
+
+    if risposte is None and stato_grezzo is None:
+        stato = json.dumps({"inizio": time.time(), "timeout": timeout})
+        return InputRequiredResult(
+            input_requests={CHIAVE_PROVA: ElicitRequest(
+                params=ElicitRequestFormParams(message=messaggio, requested_schema=SCHEMA_PROVA))},
+            request_state=stato,
+        )
+
+    base["inviata"] = True
+    stato = _leggi_stato(stato_grezzo)
+    secondi = None
+    if stato is None:
+        base["avvisi"].append("The client did not echo a valid request_state: elapsed time unknown.")
+    else:
+        secondi = round(max(0.0, time.time() - float(stato["inizio"])), 3)
+    base["secondi"] = secondi
+
+    risposta = risposte.get(CHIAVE_PROVA) if isinstance(risposte, dict) else None
+    if risposta is None:
+        base["esito"] = "errore"
+        base["tipo_errore"] = "risposta_malformata"
+        base["errore"] = ("The client retried the tool call without an answer to the elicitation "
+                          f"'{CHIAVE_PROVA}' in inputResponses.")
+        return base
+    if not isinstance(risposta, ElicitResult):
+        base["esito"] = "errore"
+        base["tipo_errore"] = "risposta_malformata"
+        base["errore"] = f"The client answered the elicitation with a {type(risposta).__name__}, not an ElicitResult."
+        return base
+    if secondi is not None and secondi > timeout:
+        base["esito"] = "timeout"
+        base["errore"] = (f"The client answered ({risposta.action}) after {secondi:g} s, beyond the timeout of "
+                          f"{timeout:g} s.")
+        return base
+    base["esito"] = risposta.action
+    base["contenuto"] = risposta.content
+    _controlla_contenuto_prova(base)
+    return base
 
 
 @app.tool()
 async def prova_elicitazione(
     ctx: Context,
     messaggio: str = "Confermi la prova?",
-    timeout_secondi: float = 10,
-) -> dict[str, Any]:
-    """Send a real form-mode test elicitation (one boolean field) to the connected client and report
-    the outcome (accept, decline, cancel) and the elapsed time. If the client does not answer within
-    `timeout_secondi` (clamped between 1 and ELICITATION_PROBE_MAX_TIMEOUT, default 300) the probe stops
-    with a clear timeout error. Nothing is sent if the client did not declare form elicitation."""
-    timeout = min(max(float(timeout_secondi), TIMEOUT_MIN), _timeout_massimo())
+    timeout_secondi: float = TIMEOUT_DEFAULT,
+) -> dict[str, Any] | InputRequiredResult:
+    """Send the connected client a real form-mode test elicitation (one boolean field) and report the
+    outcome (accept, decline, cancel), the elapsed time and the error kind if it fails (MCP error from the
+    client, connection closed, malformed answer, no channel to the client).
+    `messaggio` is at most 1000 characters. `timeout_secondi` is clamped between 1 and
+    ELICITATION_PROBE_MAX_TIMEOUT (default 300); non-finite values fall back to 10.
+    On protocol revisions up to 2025-11-25 the server sends an elicitation/create request and stops waiting
+    at the timeout. On 2026-07-28 the server cannot send requests: the tool returns an InputRequiredResult
+    with the question, the client answers and retries the call, and a late answer is reported as timeout.
+    Nothing is sent if the client did not declare form elicitation."""
+    timeout, avvisi = _normalizza_timeout(timeout_secondi)
     base: dict[str, Any] = {"messaggio": messaggio, "timeout_secondi": timeout, "inviata": False,
-                            "esito": None, "contenuto": None, "secondi": None, "errore": None}
+                            "esito": None, "contenuto": None, "secondi": None, "errore": None,
+                            "tipo_errore": None, "revisione_protocollo": None, "modalita_elicitazione": None,
+                            "avvisi": avvisi}
+
+    if not isinstance(messaggio, str) or not messaggio.strip():
+        base["errore"] = "The message is empty: write the question to show to the user."
+        return base
+    if len(messaggio) > MESSAGGIO_MAX:
+        base["messaggio"] = messaggio[:80] + "..."
+        base["errore"] = (f"The message is {len(messaggio)} characters long, the limit is {MESSAGGIO_MAX}: "
+                          "no request was sent.")
+        return base
 
     sessione = _sessione(ctx)
     if sessione is None:
-        base["errore"] = "No MCP session available: run this tool from a connected MCP client."
+        base["errore"] = NESSUNA_SESSIONE
         return base
-    if not messaggio.strip():
-        base["errore"] = "The message is empty: write the question to show to the user."
-        return base
+    revisione = _revisione(ctx, sessione)
+    base["revisione_protocollo"] = revisione
     modi = _modi_elicitazione(getattr(sessione, "client_capabilities", None))
     if not modi["form"]:
         base["errore"] = ("The client did not declare form-mode elicitation, so no request was sent "
                           "(the spec forbids it). Run controlla_client for details.")
         return base
+
+    if _moderna(revisione):
+        if not INPUT_REQUIRED_SUPPORTATO:
+            base["modalita_elicitazione"] = f"InputRequiredResult ({revisione})"
+            base["errore"] = _avviso_non_supportato(revisione) + "."
+            return base
+        return await _prova_input_required(ctx, base, messaggio, timeout)
+
+    base["modalita_elicitazione"] = MODALITA_RICHIESTA
     if getattr(sessione, "can_send_request", True) is False:
-        base["errore"] = ("This connection cannot carry server-initiated requests right now "
-                          "(e.g. stateless HTTP): the elicitation could not be sent.")
+        base["esito"] = "errore"
+        base["tipo_errore"] = "canale_assente"
+        base["errore"] = ("This connection has no channel for server-initiated requests (e.g. stateless HTTP): "
+                          "the elicitation could not be sent.")
         return base
 
     base["inviata"] = True
@@ -172,132 +407,254 @@ async def prova_elicitazione(
     except TimeoutError:
         base["secondi"] = round(time.monotonic() - inizio, 3)
         base["esito"] = "timeout"
+        base["tipo_errore"] = "timeout"
         base["errore"] = (f"The client did not answer within {timeout:g} s: the probe stopped. "
                           "The client may be waiting for the user or may ignore elicitation requests.")
         return base
-    except Exception as exc:  # il client puo' rispondere con un errore JSON-RPC
+    except Exception as exc:
         base["secondi"] = round(time.monotonic() - inizio, 3)
-        base["esito"] = "errore"
-        base["errore"] = f"The client answered with an error: {exc}"
+        _errore_invio(base, exc, timeout)
         return base
 
     base["secondi"] = round(time.monotonic() - inizio, 3)
     base["esito"] = getattr(risultato, "action", None)
     base["contenuto"] = getattr(risultato, "content", None)
-    if base["esito"] == "accept":
-        try:
-            Draft202012Validator(SCHEMA_PROVA).validate(base["contenuto"] or {})
-        except Exception as exc:
-            base["errore"] = f"The client accepted but the content does not match the schema: {exc}"
+    _controlla_contenuto_prova(base)
     return base
 
 
-def _campi_sensibili(nome: str, prop: Any) -> list[str]:
-    testi = [nome]
+# --- valida_schema --------------------------------------------------------------------------------------
+
+# Parole (o sequenze di parole) che fanno pensare a un segreto. Si confrontano parole intere, dopo aver
+# separato camelCase e i separatori _ - . e spazi: cosi' max_tokens, secretary, compass, bypass non scattano.
+_SENSIBILI: list[tuple[str, list[tuple[str, ...]]]] = [
+    ("password", [("password",), ("passwords",), ("passwd",), ("passphrase",), ("pwd",), ("passcode",),
+                  ("parola", "d", "ordine")]),
+    ("api key", [("api", "key"), ("api", "keys"), ("apikey",), ("chiave", "api")]),
+    ("token", [("token",), ("bearer",), ("jwt",)]),
+    ("secret", [("secret",), ("secrets",), ("segreto",)]),
+    ("private key", [("private", "key"), ("privatekey",), ("chiave", "privata"), ("ssh", "key")]),
+    ("credential", [("credential",), ("credentials",), ("credenziale",), ("credenziali",)]),
+    ("access key", [("access", "key"), ("accesskey",)]),
+    ("one-time code", [("otp",), ("totp",), ("2fa",), ("mfa",)]),
+    ("PIN", [("pin",)]),
+    ("payment card", [("credit", "card"), ("card", "number"), ("cvv",), ("cvc",), ("iban",)]),
+    ("national ID", [("ssn",), ("social", "security"), ("codice", "fiscale")]),
+]
+# Corrispondenze dubbie anche nel nome (es. "pin" puo' essere una puntina sulla mappa).
+_SEMPRE_DUBBIE = {"PIN"}
+
+_FORMATI_STRINGA = ("email", "uri", "date", "date-time")
+_CHIAVI_STRINGA = {"type", "title", "description", "minLength", "maxLength", "format", "default",
+                   "enum", "enumNames", "oneOf"}
+_CHIAVI_NUMERO = {"type", "title", "description", "minimum", "maximum", "default"}
+_CHIAVI_BOOLEANO = {"type", "title", "description", "default"}
+_CHIAVI_ARRAY = {"type", "title", "description", "minItems", "maxItems", "items", "default"}
+_CHIAVI_RADICE = {"$schema", "type", "properties", "required", "title", "description"}
+
+
+def _breve(valore: Any, limite: int = 60) -> str:
+    try:
+        testo = json.dumps(valore, ensure_ascii=False, default=str)
+    except Exception:
+        testo = repr(valore)
+    return testo if len(testo) <= limite else testo[:limite] + "..."
+
+
+def _parole(testo: str) -> list[str]:
+    testo = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", testo)
+    testo = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", testo)
+    return [p for p in re.split(r"[^0-9a-zA-Z]+", testo.lower()) if p]
+
+
+def _contiene(parole: list[str], sequenza: tuple[str, ...]) -> bool:
+    n = len(sequenza)
+    return any(tuple(parole[i:i + n]) == sequenza for i in range(len(parole) - n + 1))
+
+
+def _tipi_segreto(testo: str) -> list[str]:
+    parole = _parole(testo)
+    return [etichetta for etichetta, sequenze in _SENSIBILI if any(_contiene(parole, s) for s in sequenze)]
+
+
+def _campo_sensibile(nome: str, prop: Any) -> dict[str, Any] | None:
+    """Tipi di segreto chiesti da un campo; certezza alta se nel nome o nel titolo, dubbia se solo nella
+    descrizione o per parole ambigue."""
+    forti = _tipi_segreto(nome)
+    deboli: list[str] = []
     if isinstance(prop, dict):
-        testi += [str(prop.get("title", "")), str(prop.get("description", ""))]
-    trovati = []
-    for etichetta, regex in _SENSIBILI:
-        if any(regex.search(t) for t in testi):
-            trovati.append(etichetta)
-    return trovati
+        if isinstance(prop.get("title"), str):
+            forti += [t for t in _tipi_segreto(prop["title"]) if t not in forti]
+        if isinstance(prop.get("description"), str):
+            deboli = [t for t in _tipi_segreto(prop["description"]) if t not in forti]
+    dubbi = [t for t in forti if t in _SEMPRE_DUBBIE] + deboli
+    certi = [t for t in forti if t not in _SEMPRE_DUBBIE]
+    if not certi and not dubbi:
+        return None
+    return {"campo": nome, "sembra": certi + dubbi, "certezza": "alta" if certi else "dubbia"}
 
 
-def _controlla_enum_oneof(nome: str, prop: dict, problemi: list[str]) -> None:
+def _e_intero(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _e_numero(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _lista_stringhe(v: Any) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) for x in v)
+
+
+def _opzioni_const(v: Any) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(o, dict) and isinstance(o.get("const"), str) for o in v)
+
+
+def _controlla_comuni(nome: str, prop: dict, problemi: list[str]) -> None:
+    for chiave in ("title", "description"):
+        if chiave in prop and not isinstance(prop[chiave], str):
+            problemi.append(f"'{nome}': '{chiave}' must be a string, got {_breve(prop[chiave])}.")
+
+
+def _controlla_stringa(nome: str, prop: dict, problemi: list[str], avvisi: list[str]) -> None:
+    if "format" in prop:
+        fmt = prop["format"]
+        if not isinstance(fmt, str):
+            problemi.append(f"'{nome}': 'format' must be a string, got {_breve(fmt)}.")
+        elif fmt not in _FORMATI_STRINGA:
+            problemi.append(f"'{nome}': format '{fmt}' not allowed (use one of {list(_FORMATI_STRINGA)}).")
+    for chiave in ("minLength", "maxLength"):
+        if chiave in prop and not (_e_intero(prop[chiave]) and prop[chiave] >= 0):
+            problemi.append(f"'{nome}': '{chiave}' must be a non-negative integer, got {_breve(prop[chiave])}.")
     if "enum" in prop:
         valori = prop["enum"]
-        if not isinstance(valori, list) or not valori or not all(isinstance(v, str) for v in valori):
-            problemi.append(f"'{nome}': enum must be a non-empty list of strings.")
-        nomi = prop.get("enumNames")
-        if nomi is not None and (not isinstance(nomi, list) or len(nomi) != len(valori or [])):
-            problemi.append(f"'{nome}': enumNames must have the same length as enum.")
+        if not _lista_stringhe(valori):
+            problemi.append(f"'{nome}': enum must be a non-empty list of strings, got {_breve(valori)}.")
+        if "enumNames" in prop:
+            nomi = prop["enumNames"]
+            avvisi.append(f"'{nome}': enumNames is deprecated, prefer oneOf with {{const, title}}.")
+            if not isinstance(nomi, list) or not all(isinstance(x, str) for x in nomi):
+                problemi.append(f"'{nome}': enumNames must be a list of strings, got {_breve(nomi)}.")
+            elif isinstance(valori, list) and len(nomi) != len(valori):
+                problemi.append(f"'{nome}': enumNames must have the same length as enum.")
+    elif "enumNames" in prop:
+        problemi.append(f"'{nome}': enumNames without enum.")
     if "oneOf" in prop:
-        opzioni = prop["oneOf"]
-        if not isinstance(opzioni, list) or not opzioni or not all(
-            isinstance(o, dict) and isinstance(o.get("const"), str) for o in opzioni
-        ):
+        if not _opzioni_const(prop["oneOf"]):
             problemi.append(f"'{nome}': oneOf must be a non-empty list of {{const, title}} string options.")
+        else:
+            senza_titolo = [o["const"] for o in prop["oneOf"] if not isinstance(o.get("title"), str)]
+            if senza_titolo:
+                avvisi.append(f"'{nome}': oneOf options {senza_titolo} have no string title.")
+    if "default" in prop and not isinstance(prop["default"], str):
+        problemi.append(f"'{nome}': default must be a string, got {_breve(prop['default'])}.")
+
+
+def _controlla_numero(nome: str, tipo: str, prop: dict, problemi: list[str]) -> None:
+    for chiave in ("minimum", "maximum", "default"):
+        if chiave in prop:
+            v = prop[chiave]
+            ok = _e_intero(v) if (tipo == "integer" and chiave == "default") else _e_numero(v)
+            if not ok:
+                problemi.append(f"'{nome}': '{chiave}' must be a {'integer' if tipo == 'integer' and chiave == 'default' else 'number'}, got {_breve(v)}.")
+
+
+def _controlla_array(nome: str, prop: dict, problemi: list[str]) -> None:
+    items = prop.get("items")
+    ok = isinstance(items, dict) and (
+        (items.get("type") == "string" and _lista_stringhe(items.get("enum")))
+        or _opzioni_const(items.get("anyOf"))
+    )
+    if not ok:
+        problemi.append(f"'{nome}': arrays are only allowed as multi-select: items must be "
+                        "{type: string, enum: [strings]} or {anyOf: [{const, title}, ...]}.")
+    for chiave in ("minItems", "maxItems"):
+        if chiave in prop and not (_e_intero(prop[chiave]) and prop[chiave] >= 0):
+            problemi.append(f"'{nome}': '{chiave}' must be a non-negative integer, got {_breve(prop[chiave])}.")
+    if "default" in prop and not (isinstance(prop["default"], list)
+                                  and all(isinstance(x, str) for x in prop["default"])):
+        problemi.append(f"'{nome}': default must be a list of strings, got {_breve(prop['default'])}.")
 
 
 def _controlla_proprieta(nome: str, prop: Any, problemi: list[str], avvisi: list[str]) -> None:
     if not isinstance(prop, dict):
-        problemi.append(f"'{nome}': the property definition must be an object.")
+        problemi.append(f"'{nome}': the property definition must be an object, got {_breve(prop)}.")
         return
     if "$ref" in prop:
         problemi.append(f"'{nome}': $ref is not allowed, properties must be inline primitives.")
         return
+    if "anyOf" in prop or "allOf" in prop or "not" in prop:
+        problemi.append(f"'{nome}': anyOf/allOf/not are not allowed on a property (use oneOf on a string "
+                        "for titled single-select, or items.anyOf for multi-select).")
     tipo = prop.get("type")
     if isinstance(tipo, list):
-        problemi.append(f"'{nome}': type must be a single primitive, not a list {tipo}.")
+        problemi.append(f"'{nome}': type must be a single primitive, not a list {_breve(tipo)}.")
         return
+    if tipo is None:
+        problemi.append(f"'{nome}': missing 'type'.")
+        return
+    if not isinstance(tipo, str):
+        problemi.append(f"'{nome}': type must be a string, got {_breve(tipo)}.")
+        return
+    _controlla_comuni(nome, prop, problemi)
     if tipo == "string":
         ammesse = _CHIAVI_STRINGA
-        fmt = prop.get("format")
-        if fmt is not None and fmt not in _FORMATI_STRINGA:
-            problemi.append(f"'{nome}': format '{fmt}' not allowed (use one of {sorted(_FORMATI_STRINGA)}).")
-        _controlla_enum_oneof(nome, prop, problemi)
+        _controlla_stringa(nome, prop, problemi, avvisi)
     elif tipo in ("number", "integer"):
         ammesse = _CHIAVI_NUMERO
+        _controlla_numero(nome, tipo, prop, problemi)
     elif tipo == "boolean":
         ammesse = _CHIAVI_BOOLEANO
+        if "default" in prop and not isinstance(prop["default"], bool):
+            problemi.append(f"'{nome}': default must be a boolean, got {_breve(prop['default'])}.")
     elif tipo == "array":
         ammesse = _CHIAVI_ARRAY
-        items = prop.get("items")
-        ok = isinstance(items, dict) and (
-            (items.get("type") == "string" and isinstance(items.get("enum"), list) and items["enum"])
-            or (isinstance(items.get("anyOf"), list) and items["anyOf"]
-                and all(isinstance(o, dict) and isinstance(o.get("const"), str) for o in items["anyOf"]))
-        )
-        if not ok:
-            problemi.append(f"'{nome}': arrays are only allowed as multi-select: items must be "
-                            "{type: string, enum: [...]} or {anyOf: [{const, title}, ...]}.")
+        _controlla_array(nome, prop, problemi)
     elif tipo in ("object", "null"):
         problemi.append(f"'{nome}': type '{tipo}' is not allowed, the schema must be flat (string, number, "
                         "integer, boolean or enum).")
         return
-    elif tipo is None:
-        problemi.append(f"'{nome}': missing 'type'.")
-        return
     else:
         problemi.append(f"'{nome}': unknown type '{tipo}'.")
         return
-    extra = sorted(set(prop) - ammesse)
+    extra = sorted(str(k) for k in set(prop) - ammesse - {"anyOf", "allOf", "not"})
     if extra:
         avvisi.append(f"'{nome}': keywords {extra} are not part of the elicitation spec and clients may ignore them.")
 
 
-@app.tool()
-def valida_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Check a form-mode elicitation `requestedSchema` against the MCP spec: root must be an object
-    whose properties are flat primitives (string with optional email/uri/date/date-time format, number,
-    integer, boolean, single-select enum, multi-select enum array); no nesting or $ref. Also flags fields
-    that ask for passwords, API keys, tokens or other secrets, which must use URL mode instead."""
+def _valida(schema: Any) -> dict[str, Any]:
     problemi: list[str] = []
     avvisi: list[str] = []
     sensibili: list[dict[str, Any]] = []
 
     if not isinstance(schema, dict):
-        return {"valido": False, "problemi": ["The schema must be a JSON object."], "avvisi": [],
-                "campi_sensibili": [], "messaggio": "Invalid schema."}
+        return {"valido": False, "sconsigliato": False, "problemi": ["The schema must be a JSON object."],
+                "avvisi": [], "campi_sensibili": [], "messaggio": "Invalid schema."}
     try:
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         problemi.append(f"Not a valid JSON Schema: {exc.message}")
+    except Exception as exc:  # meta-validazione su input strani: si riporta, non si solleva
+        problemi.append(f"Not a valid JSON Schema ({type(exc).__name__}).")
 
     if schema.get("type") != "object":
-        problemi.append("The root 'type' must be 'object'.")
-    extra = sorted(set(schema) - _CHIAVI_RADICE)
+        problemi.append(f"The root 'type' must be 'object', got {_breve(schema.get('type'))}.")
+    extra = sorted(str(k) for k in set(schema) - _CHIAVI_RADICE)
     if extra:
         avvisi.append(f"Root keywords {extra} are not part of the elicitation spec.")
+    for chiave in ("title", "description", "$schema"):
+        if chiave in schema and not isinstance(schema[chiave], str):
+            problemi.append(f"Root '{chiave}' must be a string.")
     proprieta = schema.get("properties")
     if not isinstance(proprieta, dict) or not proprieta:
         problemi.append("'properties' must be a non-empty object.")
         proprieta = {}
-    for nome, prop in proprieta.items():
+    for chiave, prop in proprieta.items():
+        nome = str(chiave)
         _controlla_proprieta(nome, prop, problemi, avvisi)
-        tipi = _campi_sensibili(nome, prop)
-        if tipi:
-            sensibili.append({"campo": nome, "sembra": tipi})
+        trovato = _campo_sensibile(nome, prop)
+        if trovato:
+            sensibili.append(trovato)
     richiesti = schema.get("required", [])
     if not isinstance(richiesti, list) or not all(isinstance(r, str) for r in richiesti):
         problemi.append("'required' must be a list of property names.")
@@ -307,47 +664,105 @@ def valida_schema(schema: dict[str, Any]) -> dict[str, Any]:
                 problemi.append(f"'required' lists '{r}', which is not in properties.")
 
     for s in sensibili:
-        problemi.append(f"'{s['campo']}' seems to ask for a secret ({', '.join(s['sembra'])}): servers must not "
-                        "request sensitive information in form mode, use URL-mode elicitation instead.")
+        if s["certezza"] == "alta":
+            avvisi.append(f"STRONGLY DISCOURAGED: '{s['campo']}' asks for a secret ({', '.join(s['sembra'])}). "
+                          "Servers must not request sensitive information in form mode: use URL-mode "
+                          "elicitation instead.")
+        else:
+            avvisi.append(f"'{s['campo']}' might ask for sensitive data ({', '.join(s['sembra'])}): check it "
+                          "is not a secret, otherwise use URL-mode elicitation.")
     valido = not problemi
-    if valido:
+    sconsigliato = any(s["certezza"] == "alta" for s in sensibili)
+    if valido and sconsigliato:
+        messaggio = "The schema follows the spec but asks for secrets: strongly discouraged, use URL mode."
+    elif valido:
         messaggio = "The schema is a valid flat elicitation schema and asks for no secrets."
     else:
         messaggio = f"The schema has {len(problemi)} problem(s)."
-    return {"valido": valido, "problemi": problemi, "avvisi": avvisi,
+    return {"valido": valido, "sconsigliato": sconsigliato, "problemi": problemi, "avvisi": avvisi,
             "campi_sensibili": sensibili, "messaggio": messaggio}
 
 
+@app.tool()
+def valida_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Check a form-mode elicitation `requestedSchema` against the MCP spec: root must be an object
+    whose properties are flat primitives (string with optional email/uri/date/date-time format, number,
+    integer, boolean, single-select enum or oneOf, multi-select enum array); no nesting, $ref or anyOf.
+    Fields that ask for passwords, API keys, tokens or other secrets make the schema strongly discouraged
+    (`sconsigliato`, warning in `avvisi`): secrets must use URL mode. Never raises: any input gets a report."""
+    try:
+        return _valida(schema)
+    except Exception as exc:  # protezione generale: mai un errore, sempre un rapporto
+        return {"valido": False, "sconsigliato": False,
+                "problemi": [f"The schema could not be fully checked ({type(exc).__name__}): it has an "
+                             "unexpected shape."],
+                "avvisi": [], "campi_sensibili": [], "messaggio": "The schema has 1 problem(s)."}
+
+
+# --- simula_risposta ------------------------------------------------------------------------------------
+
 _ESITI = ("accept", "decline", "cancel", "timeout")
+
+
+def _problemi_contenuto(contenuto: Any) -> list[str]:
+    """Cosa rende il contenuto non conforme a ElicitResult.content (valori primitivi o liste di stringhe)."""
+    if not isinstance(contenuto, dict):
+        return [f"content must be an object, got {_breve(contenuto)}."]
+    problemi = []
+    for chiave, valore in contenuto.items():
+        if not isinstance(chiave, str):
+            problemi.append(f"key {_breve(chiave)} must be a string.")
+        if valore is None or isinstance(valore, (str, bool, int)):
+            continue
+        if isinstance(valore, float):
+            if not math.isfinite(valore):
+                problemi.append(f"'{chiave}': {valore} is not a valid JSON number.")
+            continue
+        if isinstance(valore, list) and all(isinstance(x, str) for x in valore):
+            continue
+        problemi.append(f"'{chiave}': {_breve(valore)} is not allowed (only string, number, boolean, null or "
+                        "list of strings).")
+    return problemi
 
 
 @app.tool()
 def simula_risposta(esito: str, contenuto: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a fake elicitation outcome to test how a server handles each case.
     `esito` is one of: accept, decline, cancel, timeout. For accept, `contenuto` is the submitted data
-    (default: {"conferma": true}). Returns the wire-format result (or the timeout error) plus advice
-    on how a well-behaved server should handle it."""
-    scelta = (esito or "").strip().lower()
+    (default: {"conferma": true}); it must be ElicitResult-compliant (flat object of strings, numbers,
+    booleans, null or lists of strings), otherwise the tool says what is wrong. Returns the wire-format
+    result (or, for timeout, the error the server's own SDK raises) plus advice on how to handle it."""
+    scelta = (esito if isinstance(esito, str) else "").strip().lower()
     if scelta not in _ESITI:
-        return {"esito": scelta or None, "risultato": None, "errore": None,
+        return {"esito": scelta or None, "risultato": None, "errore": None, "conforme": None,
                 "messaggio": f"Unknown outcome '{esito}': use one of {', '.join(_ESITI)}."}
     if scelta == "accept":
         dati = contenuto if contenuto is not None else {"conferma": True}
-        return {"esito": "accept", "risultato": {"action": "accept", "content": dati}, "errore": None,
+        problemi = _problemi_contenuto(dati)
+        if problemi:
+            return {"esito": "accept", "risultato": None, "errore": None, "conforme": False,
+                    "problemi_contenuto": problemi,
+                    "messaggio": "This content is not a valid ElicitResult content: a client cannot send it "
+                                 "(only a flat object of strings, numbers, booleans, null or lists of strings)."}
+        risultato = ElicitResult(action="accept", content=dati).model_dump(mode="json", exclude_none=True)
+        return {"esito": "accept", "risultato": risultato, "errore": None, "conforme": True,
                 "messaggio": "The user submitted the form: validate the content against the requested schema "
                              "before using it."}
     if scelta == "decline":
-        return {"esito": "decline", "risultato": {"action": "decline"}, "errore": None,
+        return {"esito": "decline", "risultato": {"action": "decline"}, "errore": None, "conforme": True,
                 "messaggio": "The user explicitly refused: do not ask again right away, continue without the "
                              "data or explain what is missing."}
     if scelta == "cancel":
-        return {"esito": "cancel", "risultato": {"action": "cancel"}, "errore": None,
+        return {"esito": "cancel", "risultato": {"action": "cancel"}, "errore": None, "conforme": True,
                 "messaggio": "The user dismissed the request without choosing: stop the operation gracefully; "
                              "asking again later is acceptable."}
-    return {"esito": "timeout", "risultato": None,
-            "errore": {"code": -32001, "message": "Request timed out: the client did not answer the elicitation."},
-            "messaggio": "No answer arrived: stop waiting, release resources and report a clear error instead "
-                         "of hanging."}
+    return {"esito": "timeout", "risultato": None, "conforme": True,
+            "errore": {"code": REQUEST_TIMEOUT, "message": "Request 'elicitation/create' timed out"},
+            "messaggio": "No answer arrived. The client sends nothing on a timeout: -32001 (REQUEST_TIMEOUT) is an "
+                         "internal code that the server's own MCP SDK raises when its read timeout elapses, not "
+                         "something the client returns. On protocol 2026-07-28 there is not even that: the client "
+                         "simply never retries the tool call. Stop waiting, release resources and report a clear "
+                         "error instead of hanging."}
 
 
 pro.registra(app)
@@ -364,4 +779,5 @@ def main(argv: list[str] | None = None) -> None:
     else:
         from . import correzione_proactor
         correzione_proactor.applica()   # Windows + Python 3.12: un 10054 bloccava lo spegnimento
-        app.run("streamable-http", host="127.0.0.1", port=a.http, streamable_http_path="/mcp")
+        app.run("streamable-http", host="127.0.0.1", port=a.http, streamable_http_path="/mcp",
+                transport_security=sicurezza_trasporto())

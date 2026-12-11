@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cedrinoalessio-jpg/elicitation-probe",
-  "description": "Un server da banco di prova per l'elicitazione MCP. Dice se il client connesso la supporta e la",
+  "description": "Test bench for MCP elicitation: checks client support, probes real requests, validates schemas.",
   "version": "0.1.0",
   "repository": {
     "url": "https://github.com/cedrinoalessio-jpg/elicitation-probe",
