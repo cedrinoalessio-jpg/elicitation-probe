@@ -251,7 +251,7 @@ def _normalizza_timeout(valore: Any) -> tuple[float, list[str]]:
 # Parole che, in un messaggio di prova, vogliono dire "dammi un segreto": oltre a quelle di valida_schema.
 _PAROLE_SEGRETE_MESSAGGIO = {
     "code", "codes", "codice", "codici", "key", "keys", "chiave", "chiavi", "pin", "pins", "password",
-    "passwords", "otp", "cvv", "cvc", "verification", "verifica", "seed", "mnemonic",
+    "passwords", "otp", "cvv", "cvc", "seed", "mnemonic",
 }
 
 
@@ -636,6 +636,7 @@ def _controlla_stringa(nome: str, prop: dict, problemi: list[str], avvisi: list[
     for chiave in ("minLength", "maxLength"):
         if chiave in prop and not (_e_intero(prop[chiave]) and prop[chiave] >= 0):
             problemi.append(f"'{nome}': '{chiave}' must be a non-negative integer, got {_breve(prop[chiave])}.")
+    _controlla_intervallo(nome, prop, "minLength", "maxLength", problemi)
     if "enum" in prop:
         valori = prop["enum"]
         if not _lista_stringhe(valori):
@@ -649,15 +650,35 @@ def _controlla_stringa(nome: str, prop: dict, problemi: list[str], avvisi: list[
                 problemi.append(f"'{nome}': enumNames must have the same length as enum.")
     elif "enumNames" in prop:
         problemi.append(f"'{nome}': enumNames without enum.")
+    ammessi: set[str] | None = None
+    if _lista_stringhe(prop.get("enum")):
+        ammessi = set(prop["enum"])
     if "oneOf" in prop:
         if not _opzioni_const(prop["oneOf"]):
             problemi.append(f"'{nome}': oneOf must be a non-empty list of {{const, title}} string options.")
         else:
-            senza_titolo = [o["const"] for o in prop["oneOf"] if not isinstance(o.get("title"), str)]
-            if senza_titolo:
-                avvisi.append(f"'{nome}': oneOf options {senza_titolo} have no string title.")
-    if "default" in prop and not isinstance(prop["default"], str):
-        problemi.append(f"'{nome}': default must be a string, got {_breve(prop['default'])}.")
+            _controlla_titoli_opzioni(nome, "oneOf", prop["oneOf"], problemi)
+            ammessi = {o["const"] for o in prop["oneOf"]}
+    if "default" in prop:
+        if not isinstance(prop["default"], str):
+            problemi.append(f"'{nome}': default must be a string, got {_breve(prop['default'])}.")
+        elif ammessi is not None and prop["default"] not in ammessi:
+            problemi.append(f"'{nome}': default {_breve(prop['default'])} is not one of the allowed values.")
+
+
+def _controlla_titoli_opzioni(nome: str, chiave: str, opzioni: list, problemi: list[str]) -> None:
+    """Nell'SDK (OneOfItem, AnyOfItem) ogni opzione ha `const` e `title` obbligatori, entrambi stringhe."""
+    senza_titolo = [o["const"] for o in opzioni if not isinstance(o.get("title"), str)]
+    if senza_titolo:
+        problemi.append(f"'{nome}': {chiave} options {_breve(senza_titolo)} have no string title "
+                        "(title is required by the spec).")
+
+
+def _controlla_intervallo(nome: str, prop: dict, basso: str, alto: str, problemi: list[str]) -> None:
+    a, b = prop.get(basso), prop.get(alto)
+    if _e_numero(a) and _e_numero(b) and a > b:
+        problemi.append(f"'{nome}': '{basso}' ({_breve(a)}) is greater than '{alto}' ({_breve(b)}): "
+                        "no value can satisfy it.")
 
 
 def _controlla_numero(nome: str, tipo: str, prop: dict, problemi: list[str]) -> None:
@@ -667,23 +688,32 @@ def _controlla_numero(nome: str, tipo: str, prop: dict, problemi: list[str]) -> 
             ok = _e_intero(v) if (tipo == "integer" and chiave == "default") else _e_numero(v)
             if not ok:
                 problemi.append(f"'{nome}': '{chiave}' must be a {'integer' if tipo == 'integer' and chiave == 'default' else 'number'}, got {_breve(v)}.")
+    _controlla_intervallo(nome, prop, "minimum", "maximum", problemi)
 
 
 def _controlla_array(nome: str, prop: dict, problemi: list[str]) -> None:
     items = prop.get("items")
-    ok = isinstance(items, dict) and (
-        (items.get("type") == "string" and _lista_stringhe(items.get("enum")))
-        or _opzioni_const(items.get("anyOf"))
-    )
-    if not ok:
+    ammessi: set[str] | None = None
+    if isinstance(items, dict) and items.get("type") == "string" and _lista_stringhe(items.get("enum")):
+        ammessi = set(items["enum"])
+    elif isinstance(items, dict) and _opzioni_const(items.get("anyOf")):
+        _controlla_titoli_opzioni(nome, "items.anyOf", items["anyOf"], problemi)
+        ammessi = {o["const"] for o in items["anyOf"]}
+    else:
         problemi.append(f"'{nome}': arrays are only allowed as multi-select: items must be "
                         "{type: string, enum: [strings]} or {anyOf: [{const, title}, ...]}.")
     for chiave in ("minItems", "maxItems"):
         if chiave in prop and not (_e_intero(prop[chiave]) and prop[chiave] >= 0):
             problemi.append(f"'{nome}': '{chiave}' must be a non-negative integer, got {_breve(prop[chiave])}.")
-    if "default" in prop and not (isinstance(prop["default"], list)
-                                  and all(isinstance(x, str) for x in prop["default"])):
-        problemi.append(f"'{nome}': default must be a list of strings, got {_breve(prop['default'])}.")
+    _controlla_intervallo(nome, prop, "minItems", "maxItems", problemi)
+    if "default" in prop:
+        default = prop["default"]
+        if not (isinstance(default, list) and all(isinstance(x, str) for x in default)):
+            problemi.append(f"'{nome}': default must be a list of strings, got {_breve(default)}.")
+        elif ammessi is not None:
+            fuori = [x for x in default if x not in ammessi]
+            if fuori:
+                problemi.append(f"'{nome}': default values {_breve(fuori)} are not among the allowed options.")
 
 
 def _controlla_proprieta(nome: str, prop: Any, problemi: list[str], avvisi: list[str]) -> None:
@@ -727,9 +757,14 @@ def _controlla_proprieta(nome: str, prop: Any, problemi: list[str], avvisi: list
     else:
         problemi.append(f"'{nome}': unknown type '{tipo}'.")
         return
-    extra = sorted(str(k) for k in set(prop) - ammesse - {"anyOf", "allOf", "not"})
+    extra = sorted(_nome_mostrato(k) for k in islice(set(prop) - ammesse - {"anyOf", "allOf", "not"}, 20))
     if extra:
         avvisi.append(f"'{nome}': keywords {extra} are not part of the elicitation spec and clients may ignore them.")
+
+
+def _nome_mostrato(chiave: Any) -> str:
+    nome = str(chiave)
+    return nome if len(nome) <= NOME_MOSTRATO_MAX else nome[:NOME_MOSTRATO_MAX] + "..."
 
 
 def _valida(schema: Any) -> dict[str, Any]:
@@ -739,39 +774,56 @@ def _valida(schema: Any) -> dict[str, Any]:
 
     if not isinstance(schema, dict):
         return {"valido": False, "sconsigliato": False, "problemi": ["The schema must be a JSON object."],
-                "avvisi": [], "campi_sensibili": [], "messaggio": "Invalid schema."}
-    try:
-        Draft202012Validator.check_schema(schema)
-    except SchemaError as exc:
-        problemi.append(f"Not a valid JSON Schema: {exc.message}")
-    except Exception as exc:  # meta-validazione su input strani: si riporta, non si solleva
-        problemi.append(f"Not a valid JSON Schema ({type(exc).__name__}).")
+                "avvisi": [], "campi_sensibili": [], "completo": True, "messaggio": "Invalid schema."}
+    completo = True
+    if _oltre_profondita(schema, PROFONDITA_MAX):
+        # Uno schema piatto valido non supera 6 livelli: oltre il limite non si scende (ne' qui ne' in jsonschema).
+        completo = False
+        problemi.append(f"The schema is nested deeper than {PROFONDITA_MAX} levels: it cannot be a flat elicitation "
+                        "schema, and the deeper levels were not examined.")
+    else:
+        try:
+            Draft202012Validator.check_schema(schema)
+        except SchemaError as exc:
+            problemi.append(f"Not a valid JSON Schema: {str(exc.message)[:200]}")
+        except Exception as exc:  # meta-validazione su input strani: si riporta, non si solleva
+            problemi.append(f"Not a valid JSON Schema ({type(exc).__name__}).")
 
     if schema.get("type") != "object":
         problemi.append(f"The root 'type' must be 'object', got {_breve(schema.get('type'))}.")
-    extra = sorted(str(k) for k in set(schema) - _CHIAVI_RADICE)
+    # RequestedSchema nell'SDK (mcp_types): solo $schema, type, properties, required.
+    for chiave in ("title", "description"):
+        if chiave in schema:
+            avvisi.append(f"Root '{chiave}' is not part of the elicitation requestedSchema: clients ignore it, "
+                          "put the text in the request message instead.")
+    extra = sorted(_nome_mostrato(k) for k in islice(set(schema) - _CHIAVI_RADICE - {"title", "description"}, 50))
     if extra:
         avvisi.append(f"Root keywords {extra} are not part of the elicitation spec.")
-    for chiave in ("title", "description", "$schema"):
-        if chiave in schema and not isinstance(schema[chiave], str):
-            problemi.append(f"Root '{chiave}' must be a string.")
+    if "$schema" in schema and not isinstance(schema["$schema"], str):
+        problemi.append("Root '$schema' must be a string.")
     proprieta = schema.get("properties")
-    if not isinstance(proprieta, dict) or not proprieta:
-        problemi.append("'properties' must be a non-empty object.")
+    if not isinstance(proprieta, dict):
+        problemi.append("'properties' must be an object (it may be empty).")
         proprieta = {}
-    for chiave, prop in proprieta.items():
-        nome = str(chiave)
+    if len(proprieta) > PROPRIETA_MAX:
+        completo = False
+        avvisi.append(f"The schema has {len(proprieta)} properties: only the first {PROPRIETA_MAX} were examined, "
+                      "the rest was not checked.")
+    for chiave, prop in islice(proprieta.items(), PROPRIETA_MAX):
+        nome = _nome_mostrato(chiave)
         _controlla_proprieta(nome, prop, problemi, avvisi)
-        trovato = _campo_sensibile(nome, prop)
+        trovato = _campo_sensibile(str(chiave), nome, prop)
         if trovato:
             sensibili.append(trovato)
     richiesti = schema.get("required", [])
     if not isinstance(richiesti, list) or not all(isinstance(r, str) for r in richiesti):
         problemi.append("'required' must be a list of property names.")
     else:
-        for r in richiesti:
-            if r not in proprieta:
-                problemi.append(f"'required' lists '{r}', which is not in properties.")
+        mancanti = [r for r in richiesti if r not in proprieta]
+        for r in mancanti[:20]:
+            problemi.append(f"'required' lists '{_nome_mostrato(r)}', which is not in properties.")
+        if len(mancanti) > 20:
+            problemi.append(f"'required' lists {len(mancanti) - 20} more names that are not in properties.")
 
     for s in sensibili:
         if s["certezza"] == "alta":
@@ -789,8 +841,10 @@ def _valida(schema: Any) -> dict[str, Any]:
         messaggio = "The schema is a valid flat elicitation schema and asks for no secrets."
     else:
         messaggio = f"The schema has {len(problemi)} problem(s)."
+    if not completo:
+        messaggio += " Part of the schema was not examined (see problemi/avvisi)."
     return {"valido": valido, "sconsigliato": sconsigliato, "problemi": problemi, "avvisi": avvisi,
-            "campi_sensibili": sensibili, "messaggio": messaggio}
+            "campi_sensibili": sensibili, "completo": completo, "messaggio": messaggio}
 
 
 @app.tool()
@@ -798,15 +852,22 @@ def valida_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Check a form-mode elicitation `requestedSchema` against the MCP spec: root must be an object
     whose properties are flat primitives (string with optional email/uri/date/date-time format, number,
     integer, boolean, single-select enum or oneOf, multi-select enum array); no nesting, $ref or anyOf.
+    oneOf / items.anyOf options need both const and title; properties may be empty; root title and
+    description are reported as warnings; minLength > maxLength, minimum > maximum, minItems > maxItems
+    and defaults outside the allowed values are problems.
     Fields that ask for passwords, API keys, tokens or other secrets make the schema strongly discouraged
-    (`sconsigliato`, warning in `avvisi`): secrets must use URL mode. Never raises: any input gets a report."""
+    (`sconsigliato`, warning in `avvisi`): secrets must use URL mode. Only the first 300 characters of each
+    property's name, title and description, the first 200 properties and 10 nesting levels are examined;
+    `completo` is false (with a note in the report) when something was left out.
+    Never raises: any input gets a report."""
     try:
         return _valida(schema)
     except Exception as exc:  # protezione generale: mai un errore, sempre un rapporto
         return {"valido": False, "sconsigliato": False,
                 "problemi": [f"The schema could not be fully checked ({type(exc).__name__}): it has an "
                              "unexpected shape."],
-                "avvisi": [], "campi_sensibili": [], "messaggio": "The schema has 1 problem(s)."}
+                "avvisi": [], "campi_sensibili": [], "completo": False,
+                "messaggio": "The schema has 1 problem(s)."}
 
 
 # --- simula_risposta ------------------------------------------------------------------------------------

@@ -99,6 +99,36 @@ def test_client_vero_moderno_decline():
     assert r["esito"] == "decline"
 
 
+def test_client_vero_moderno_risposta_tardiva_e_timeout():
+    r = _chiama("prova_elicitazione", {"messaggio": "Confermi?", "timeout_secondi": 1},
+                elicitation_callback=_rispondi("accept", {"conferma": True}, attesa=1.5))
+    assert r["revisione_protocollo"] == "2026-07-28"
+    assert r["esito"] == "timeout" and r["tipo_errore"] == "timeout"
+    assert r["secondi"] >= 1.4 and "beyond the timeout" in r["errore"]
+    assert r["contenuto"] is None
+
+
+def test_client_vero_vede_l_etichetta_di_prova():
+    visti = []
+
+    async def callback(context, params):
+        visti.append(params.message)
+        return ElicitResult(action="decline")
+    _chiama("prova_elicitazione", {"messaggio": "Confermi?"}, elicitation_callback=callback)
+    _chiama("prova_elicitazione", {"messaggio": "Confermi?"}, mode="legacy", elicitation_callback=callback)
+    assert visti == ["[elicitation-probe TEST] Confermi?"] * 2
+
+
+def test_client_vero_messaggio_con_link_non_arriva():
+    visti = []
+
+    async def callback(context, params):
+        visti.append(params.message)
+        return ElicitResult(action="accept", content={"conferma": True})
+    r = _chiama("prova_elicitazione", {"messaggio": "Login su https://example.com"}, elicitation_callback=callback)
+    assert r["tipo_errore"] == "messaggio_rifiutato" and visti == []
+
+
 def test_client_vero_moderno_senza_capacita():
     c = _chiama("controlla_client")
     assert c["elicitazione"] is False
