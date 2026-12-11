@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.cedrinoalessio-jpg/elicitation-probe",
+  "description": "Un server da banco di prova per l'elicitazione MCP. Dice se il client connesso la supporta e la",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/cedrinoalessio-jpg/elicitation-probe",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "elicitation-probe",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://grinchdevil86.alwaysdata.net/elicitation-probe/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer <API key from https://grinchdevil86.alwaysdata.net/products/elicitation-probe>",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

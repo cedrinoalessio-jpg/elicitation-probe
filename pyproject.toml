@@ -1,0 +1,29 @@
+[project]
+name = "elicitation-probe"
+version = "0.1.0"
+description = "Un server da banco di prova per l'elicitazione MCP. Dice se il client connesso la supporta e la mette alla prova con una richiesta vera e un timeout. Controlla che gli schemi rispettino la specifica e"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=2.3,<3",
+  "jsonschema",
+]
+
+[project.urls]
+Homepage = "https://grinchdevil86.alwaysdata.net/products/elicitation-probe"
+Source = "https://github.com/cedrinoalessio-jpg/elicitation-probe"
+Issues = "https://github.com/cedrinoalessio-jpg/elicitation-probe/issues"
+
+[project.scripts]
+elicitation-probe = "elicitation_probe.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/elicitation_probe"]
