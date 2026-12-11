@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import re
 import time
+import unicodedata
+from itertools import islice
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -30,15 +33,16 @@ from mcp.types.version import MODERN_PROTOCOL_VERSIONS
 from . import pro
 
 app = MCPServer("elicitation-probe")
+logger = logging.getLogger(__name__)
 
 TIMEOUT_MIN = 1.0
 TIMEOUT_DEFAULT = 10.0
 TIMEOUT_MAX_DEFAULT = 300.0
+# L'SDK fa scadere lo stato sigillato (requestState) dopo 600 s: il tetto resta sotto, con un margine.
+TIMEOUT_MAX_LIMITE = 590.0
 MESSAGGIO_MAX = 1000
-
-# Se lo strumento puo' fare la prova con InputRequiredResult (revisioni moderne). L'SDK 2.3 lo permette:
-# uno strumento di MCPServer puo' restituire un InputRequiredResult e leggere ctx.input_responses al giro dopo.
-INPUT_REQUIRED_SUPPORTATO = True
+# Etichetta fissa davanti a ogni messaggio di prova: l'utente vede che e' una prova, non una richiesta vera.
+ETICHETTA_PROVA = "[elicitation-probe TEST] "
 
 MODALITA_RICHIESTA = "richiesta dal server"
 CHIAVE_PROVA = "elicitation_probe"
@@ -61,34 +65,59 @@ SCHEMA_PROVA: dict[str, Any] = {
 
 # --- configurazione -------------------------------------------------------------------------------------
 
-def _timeout_massimo() -> float:
-    """Tetto del timeout, da ELICITATION_PROBE_MAX_TIMEOUT (secondi). Valori non validi: 300."""
+def _timeout_massimo() -> tuple[float, list[str]]:
+    """Tetto del timeout, da ELICITATION_PROBE_MAX_TIMEOUT (secondi), con gli avvisi per il risultato.
+
+    Vuota, non numerica, non finita o sotto 1: 300. Sopra 590 (lo stato sigillato dell'SDK scade a 600 s): 590."""
     grezzo = os.environ.get("ELICITATION_PROBE_MAX_TIMEOUT", "").strip()
+    if not grezzo:
+        return TIMEOUT_MAX_DEFAULT, []
     try:
-        valore = float(grezzo) if grezzo else TIMEOUT_MAX_DEFAULT
+        valore = float(grezzo)
     except ValueError:
-        return TIMEOUT_MAX_DEFAULT
+        valore = math.nan
     if not math.isfinite(valore) or valore < TIMEOUT_MIN:
-        return TIMEOUT_MAX_DEFAULT
-    return valore
+        return TIMEOUT_MAX_DEFAULT, [f"ELICITATION_PROBE_MAX_TIMEOUT {grezzo[:40]!r} is not valid: using "
+                                     f"{TIMEOUT_MAX_DEFAULT:g} s."]
+    if valore > TIMEOUT_MAX_LIMITE:
+        return TIMEOUT_MAX_LIMITE, [f"ELICITATION_PROBE_MAX_TIMEOUT {valore:g} is above {TIMEOUT_MAX_LIMITE:g} s "
+                                    "(the SDK expires the sealed request state after 600 s): using "
+                                    f"{TIMEOUT_MAX_LIMITE:g} s."]
+    return valore, []
 
 
 def _host_ammessi() -> list[str]:
-    """Host pubblici in piu', da ELICITATION_PROBE_ALLOWED_HOSTS (separati da virgola). Vuota: solo locale."""
+    """Host pubblici in piu', da ELICITATION_PROBE_ALLOWED_HOSTS (separati da virgola). Vuota: solo locale.
+
+    Le voci con uno schema (`https://...`) e gli IPv6 senza parentesi quadre vengono ignorate con un avviso
+    nel log: un host si scrive `example.com`, `example.com:8443` o `[2001:db8::1]`."""
     grezzo = os.environ.get("ELICITATION_PROBE_ALLOWED_HOSTS", "")
-    host = []
+    host: list[str] = []
     for pezzo in grezzo.split(","):
         h = pezzo.strip()
-        if h and h not in host:
-            host.append(h)
+        if not h or h in host:
+            continue
+        if "://" in h:
+            logger.warning("ELICITATION_PROBE_ALLOWED_HOSTS: ignoring %r, write the host without a scheme "
+                           "(e.g. mcp.example.com)", h)
+            continue
+        if not h.startswith("[") and h.count(":") > 1:
+            logger.warning("ELICITATION_PROBE_ALLOWED_HOSTS: ignoring %r, write IPv6 addresses in square "
+                           "brackets (e.g. [2001:db8::1] or [2001:db8::1]:8443)", h)
+            continue
+        if h.startswith("[") and not re.fullmatch(r"\[[0-9A-Fa-f:.]+\](:(\d+|\*))?", h):
+            logger.warning("ELICITATION_PROBE_ALLOWED_HOSTS: ignoring %r, not a valid bracketed IPv6 address", h)
+            continue
+        host.append(h)
     return host
 
 
 def sicurezza_trasporto() -> TransportSecuritySettings:
     """Protezione DNS rebinding per l'HTTP: host locali sempre, piu' quelli di ELICITATION_PROBE_ALLOWED_HOSTS.
 
-    Un host senza porta (es. `example.com`) ammette sia `example.com` sia `example.com:<porta>`, e come Origin
-    `https://example.com` e `http://example.com` (anche con porta)."""
+    Un host senza porta (es. `example.com` o `[2001:db8::1]`) ammette sia `host` sia `host:<porta>`, e come
+    Origin `https://host` e `http://host` (anche con porta). Si chiama all'avvio: le voci scartate finiscono
+    nel log."""
     host = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
     origini = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
     for h in _host_ammessi():
@@ -131,11 +160,6 @@ def _revisione(ctx: Any, sessione: Any) -> str | None:
 def _moderna(revisione: str | None) -> bool:
     """True se la revisione e' moderna (2026-07-28 e successive note all'SDK): niente richieste dal server."""
     return revisione in MODERN_PROTOCOL_VERSIONS
-
-
-def _avviso_non_supportato(revisione: str | None) -> str:
-    return (f"client uses protocol revision {revisione}: elicitation goes through InputRequiredResult, "
-            "which this probe cannot exercise yet")
 
 
 def _modi_elicitazione(capacita: Any) -> dict[str, bool]:
@@ -183,9 +207,7 @@ def controlla_client(ctx: Context) -> dict[str, Any]:
                      "elicitation requests.")
     else:
         attivi = ", ".join(m for m in ("form", "url") if modi[m])
-        if moderna and not INPUT_REQUIRED_SUPPORTATO:
-            messaggio = f"The client declared elicitation in mode(s): {attivi}, but {_avviso_non_supportato(revisione)}."
-        elif moderna:
+        if moderna:
             messaggio = (f"The client supports elicitation in mode(s): {attivi}. It uses protocol revision "
                          f"{revisione}: the server cannot send requests, elicitation goes through "
                          "InputRequiredResult (the client must answer and retry the tool call). A client that "
@@ -208,21 +230,53 @@ def controlla_client(ctx: Context) -> dict[str, Any]:
 # --- prova_elicitazione ---------------------------------------------------------------------------------
 
 def _normalizza_timeout(valore: Any) -> tuple[float, list[str]]:
-    """Porta timeout_secondi fra 1 e il tetto; valori non numerici o non finiti: 10 s, con un avviso."""
-    massimo = _timeout_massimo()
+    """Porta timeout_secondi fra 1 e il tetto; valori non numerici o non finiti: min(10, tetto), con un avviso."""
+    massimo, avvisi = _timeout_massimo()
     predefinito = min(TIMEOUT_DEFAULT, massimo)
     try:
         t = float(valore)
     except (TypeError, ValueError):
-        return predefinito, [f"timeout_secondi {valore!r} is not a number: using {predefinito:g} s."]
+        return predefinito, avvisi + [f"timeout_secondi {valore!r} is not a number: using {predefinito:g} s."]
     if not math.isfinite(t):
-        return predefinito, [f"timeout_secondi {valore!r} is not finite: using the default {predefinito:g} s."]
+        return predefinito, avvisi + [f"timeout_secondi {valore!r} is not finite: using the default "
+                                      f"{predefinito:g} s."]
     if t < TIMEOUT_MIN:
-        return TIMEOUT_MIN, [f"timeout_secondi {t:g} is below the minimum: using {TIMEOUT_MIN:g} s."]
+        return TIMEOUT_MIN, avvisi + [f"timeout_secondi {t:g} is below the minimum: using {TIMEOUT_MIN:g} s."]
     if t > massimo:
-        return massimo, [f"timeout_secondi {t:g} is above the maximum (ELICITATION_PROBE_MAX_TIMEOUT): "
-                         f"using {massimo:g} s."]
-    return t, []
+        return massimo, avvisi + [f"timeout_secondi {t:g} is above the maximum (ELICITATION_PROBE_MAX_TIMEOUT): "
+                                  f"using {massimo:g} s."]
+    return t, avvisi
+
+
+# Parole che, in un messaggio di prova, vogliono dire "dammi un segreto": oltre a quelle di valida_schema.
+_PAROLE_SEGRETE_MESSAGGIO = {
+    "code", "codes", "codice", "codici", "key", "keys", "chiave", "chiavi", "pin", "pins", "password",
+    "passwords", "otp", "cvv", "cvc", "verification", "verifica", "seed", "mnemonic",
+}
+
+
+def _testo_normalizzato(testo: str) -> str:
+    """NFKC e senza caratteri invisibili (zero-width ecc.), per non farsi aggirare da varianti Unicode."""
+    testo = unicodedata.normalize("NFKC", testo)
+    return "".join(c for c in testo if unicodedata.category(c) != "Cf")
+
+
+def _motivo_messaggio_rifiutato(messaggio: str) -> str | None:
+    """Perche' il messaggio non si puo' mostrare all'utente come richiesta del server, o None se va bene.
+
+    Il messaggio lo sceglie il modello: niente link (phishing) e niente richieste di password, codici, chiavi."""
+    testo = _testo_normalizzato(messaggio)
+    basso = testo.lower()
+    if "://" in basso or re.search(r"(?<![0-9a-z])www\.", basso):
+        return ("The message contains a link (a scheme:// or www. address): test messages must not carry links, "
+                "the user would see them as a request from this server. No request was sent.")
+    parole = _parole(testo, limite=MESSAGGIO_MAX)
+    segreti = _tipi_segreto_parole(parole)
+    segreti += sorted({p for p in parole if p in _PAROLE_SEGRETE_MESSAGGIO} - set(segreti))
+    if segreti:
+        return (f"The message asks for secrets ({', '.join(segreti)}): test messages must not ask for passwords, "
+                "codes or keys. No request was sent.")
+    return None
 
 
 def _controlla_contenuto_prova(base: dict[str, Any]) -> None:
@@ -273,7 +327,9 @@ def _errore_invio(base: dict[str, Any], exc: BaseException, timeout: float) -> N
 
 
 def _leggi_stato(grezzo: Any) -> dict[str, Any] | None:
-    """Lo stato che il client rimanda indietro (opaco per lui, ma non fidato): solo se ben formato."""
+    """Lo stato del giro precedente. L'SDK (RequestStateBoundary) lo sigilla in uscita e, quando il client lo
+    rimanda, lo ha gia' decifrato e verificato (integrita', scadenza, legame con la chiamata) prima di passarlo
+    allo strumento: qui arriva il testo che abbiamo prodotto noi. Lo si legge comunque con prudenza."""
     if not isinstance(grezzo, str) or len(grezzo) > 2000:
         return None
     try:
@@ -288,7 +344,7 @@ def _leggi_stato(grezzo: Any) -> dict[str, Any] | None:
     return stato
 
 
-async def _prova_input_required(ctx: Any, base: dict[str, Any], messaggio: str,
+async def _prova_input_required(ctx: Any, base: dict[str, Any], mostrato: str,
                                 timeout: float) -> dict[str, Any] | InputRequiredResult:
     """Revisione moderna: primo giro restituisce InputRequiredResult, il giro dopo legge la risposta."""
     base["modalita_elicitazione"] = f"InputRequiredResult ({base['revisione_protocollo']})"
@@ -302,7 +358,7 @@ async def _prova_input_required(ctx: Any, base: dict[str, Any], messaggio: str,
         stato = json.dumps({"inizio": time.time(), "timeout": timeout})
         return InputRequiredResult(
             input_requests={CHIAVE_PROVA: ElicitRequest(
-                params=ElicitRequestFormParams(message=messaggio, requested_schema=SCHEMA_PROVA))},
+                params=ElicitRequestFormParams(message=mostrato, requested_schema=SCHEMA_PROVA))},
             request_state=stato,
         )
 
@@ -329,6 +385,7 @@ async def _prova_input_required(ctx: Any, base: dict[str, Any], messaggio: str,
         return base
     if secondi is not None and secondi > timeout:
         base["esito"] = "timeout"
+        base["tipo_errore"] = "timeout"
         base["errore"] = (f"The client answered ({risposta.action}) after {secondi:g} s, beyond the timeout of "
                           f"{timeout:g} s.")
         return base
@@ -347,15 +404,18 @@ async def prova_elicitazione(
     """Send the connected client a real form-mode test elicitation (one boolean field) and report the
     outcome (accept, decline, cancel), the elapsed time and the error kind if it fails (MCP error from the
     client, connection closed, malformed answer, no channel to the client).
-    `messaggio` is at most 1000 characters. `timeout_secondi` is clamped between 1 and
-    ELICITATION_PROBE_MAX_TIMEOUT (default 300); non-finite values fall back to 10.
+    The user always sees `messaggio` prefixed with the fixed label "[elicitation-probe TEST] "
+    (`messaggio_mostrato`). `messaggio` is at most 1000 characters and is refused, with nothing sent, if it
+    contains a link (http://, https://, www. or any scheme://) or asks for passwords, codes or keys.
+    `timeout_secondi` is clamped between 1 and ELICITATION_PROBE_MAX_TIMEOUT (default 300, at most 590);
+    NaN or infinite values fall back to min(10, that maximum).
     On protocol revisions up to 2025-11-25 the server sends an elicitation/create request and stops waiting
     at the timeout. On 2026-07-28 the server cannot send requests: the tool returns an InputRequiredResult
     with the question, the client answers and retries the call, and a late answer is reported as timeout.
     Nothing is sent if the client did not declare form elicitation."""
     timeout, avvisi = _normalizza_timeout(timeout_secondi)
-    base: dict[str, Any] = {"messaggio": messaggio, "timeout_secondi": timeout, "inviata": False,
-                            "esito": None, "contenuto": None, "secondi": None, "errore": None,
+    base: dict[str, Any] = {"messaggio": messaggio, "messaggio_mostrato": None, "timeout_secondi": timeout,
+                            "inviata": False, "esito": None, "contenuto": None, "secondi": None, "errore": None,
                             "tipo_errore": None, "revisione_protocollo": None, "modalita_elicitazione": None,
                             "avvisi": avvisi}
 
@@ -367,6 +427,13 @@ async def prova_elicitazione(
         base["errore"] = (f"The message is {len(messaggio)} characters long, the limit is {MESSAGGIO_MAX}: "
                           "no request was sent.")
         return base
+    motivo = _motivo_messaggio_rifiutato(messaggio)
+    if motivo is not None:
+        base["tipo_errore"] = "messaggio_rifiutato"
+        base["errore"] = motivo
+        return base
+    mostrato = ETICHETTA_PROVA + messaggio
+    base["messaggio_mostrato"] = mostrato
 
     sessione = _sessione(ctx)
     if sessione is None:
@@ -381,11 +448,7 @@ async def prova_elicitazione(
         return base
 
     if _moderna(revisione):
-        if not INPUT_REQUIRED_SUPPORTATO:
-            base["modalita_elicitazione"] = f"InputRequiredResult ({revisione})"
-            base["errore"] = _avviso_non_supportato(revisione) + "."
-            return base
-        return await _prova_input_required(ctx, base, messaggio, timeout)
+        return await _prova_input_required(ctx, base, mostrato, timeout)
 
     base["modalita_elicitazione"] = MODALITA_RICHIESTA
     if getattr(sessione, "can_send_request", True) is False:
@@ -400,7 +463,7 @@ async def prova_elicitazione(
     try:
         async with asyncio.timeout(timeout):
             risultato = await sessione.elicit_form(
-                message=messaggio,
+                message=mostrato,
                 requested_schema=SCHEMA_PROVA,
                 related_request_id=getattr(ctx, "request_id", None),
             )
@@ -436,11 +499,17 @@ _SENSIBILI: list[tuple[str, list[tuple[str, ...]]]] = [
     ("private key", [("private", "key"), ("privatekey",), ("chiave", "privata"), ("ssh", "key")]),
     ("credential", [("credential",), ("credentials",), ("credenziale",), ("credenziali",)]),
     ("access key", [("access", "key"), ("accesskey",)]),
-    ("one-time code", [("otp",), ("totp",), ("2fa",), ("mfa",)]),
+    ("one-time code", [("otp",), ("totp",), ("2fa",), ("2", "fa"), ("mfa",)]),
     ("PIN", [("pin",)]),
     ("payment card", [("credit", "card"), ("card", "number"), ("cvv",), ("cvc",), ("iban",)]),
     ("national ID", [("ssn",), ("social", "security"), ("codice", "fiscale")]),
 ]
+# Plurali che indicano segreti solo dopo un prefisso da segreto: auth_tokens si', max_tokens o sort_keys no.
+_PLURALI_SEGRETI = {"tokens": "token", "secrets": "secret", "passwords": "password", "keys": "secret key",
+                    "credentials": "credential", "passcodes": "password"}
+_PREFISSI_SEGRETI = {"auth", "access", "refresh", "api", "bearer", "session", "client", "private", "secret",
+                     "oauth", "id", "ssh", "signing", "encryption", "master", "admin", "root", "user",
+                     "personal", "app", "service", "deploy"}
 # Corrispondenze dubbie anche nel nome (es. "pin" puo' essere una puntina sulla mappa).
 _SEMPRE_DUBBIE = {"PIN"}
 
@@ -450,20 +519,36 @@ _CHIAVI_STRINGA = {"type", "title", "description", "minLength", "maxLength", "fo
 _CHIAVI_NUMERO = {"type", "title", "description", "minimum", "maximum", "default"}
 _CHIAVI_BOOLEANO = {"type", "title", "description", "default"}
 _CHIAVI_ARRAY = {"type", "title", "description", "minItems", "maxItems", "items", "default"}
-_CHIAVI_RADICE = {"$schema", "type", "properties", "required", "title", "description"}
+# Le chiavi di RequestedSchema nell'SDK (mcp_types): $schema, type, properties, required. Niente title o
+# description alla radice.
+_CHIAVI_RADICE = {"$schema", "type", "properties", "required"}
+
+# Limiti di lavoro di valida_schema: l'input lo sceglie il chiamante, il tempo deve restare lineare e breve.
+TESTO_MAX = 300        # caratteri di nome, titolo e descrizione esaminati per proprieta'
+PROPRIETA_MAX = 200    # proprieta' esaminate
+PROFONDITA_MAX = 10    # livelli di annidamento esaminati (uno schema valido ne usa al piu' 6)
+NOME_MOSTRATO_MAX = 80
 
 
 def _breve(valore: Any, limite: int = 60) -> str:
     try:
         testo = json.dumps(valore, ensure_ascii=False, default=str)
     except Exception:
-        testo = repr(valore)
+        try:
+            testo = repr(valore)
+        except Exception:
+            testo = f"<{type(valore).__name__}>"
     return testo if len(testo) <= limite else testo[:limite] + "..."
 
 
-def _parole(testo: str) -> list[str]:
-    testo = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", testo)
-    testo = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", testo)
+def _parole(testo: str, limite: int = TESTO_MAX) -> list[str]:
+    """Parole intere di un testo (solo i primi `limite` caratteri), separando camelCase, sigle e cifre.
+
+    Le regex sono solo lookaround a larghezza fissa: tempo lineare, niente backtracking."""
+    testo = testo[:limite]
+    testo = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", testo)   # HTTPServer -> HTTP Server
+    testo = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", testo)     # userPassword, 2FA -> 2 FA
+    testo = re.sub(r"(?<=[a-z])(?=[0-9])", " ", testo)        # my2 -> my 2
     return [p for p in re.split(r"[^0-9a-zA-Z]+", testo.lower()) if p]
 
 
@@ -472,14 +557,22 @@ def _contiene(parole: list[str], sequenza: tuple[str, ...]) -> bool:
     return any(tuple(parole[i:i + n]) == sequenza for i in range(len(parole) - n + 1))
 
 
+def _tipi_segreto_parole(parole: list[str]) -> list[str]:
+    tipi = [etichetta for etichetta, sequenze in _SENSIBILI if any(_contiene(parole, s) for s in sequenze)]
+    for i in range(1, len(parole)):
+        etichetta = _PLURALI_SEGRETI.get(parole[i])
+        if etichetta and parole[i - 1] in _PREFISSI_SEGRETI and etichetta not in tipi:
+            tipi.append(etichetta)
+    return tipi
+
+
 def _tipi_segreto(testo: str) -> list[str]:
-    parole = _parole(testo)
-    return [etichetta for etichetta, sequenze in _SENSIBILI if any(_contiene(parole, s) for s in sequenze)]
+    return _tipi_segreto_parole(_parole(testo))
 
 
-def _campo_sensibile(nome: str, prop: Any) -> dict[str, Any] | None:
+def _campo_sensibile(nome: str, mostrato: str, prop: Any) -> dict[str, Any] | None:
     """Tipi di segreto chiesti da un campo; certezza alta se nel nome o nel titolo, dubbia se solo nella
-    descrizione o per parole ambigue."""
+    descrizione o per parole ambigue. Di nome, titolo e descrizione si guardano i primi 300 caratteri."""
     forti = _tipi_segreto(nome)
     deboli: list[str] = []
     if isinstance(prop, dict):
@@ -491,7 +584,24 @@ def _campo_sensibile(nome: str, prop: Any) -> dict[str, Any] | None:
     certi = [t for t in forti if t not in _SEMPRE_DUBBIE]
     if not certi and not dubbi:
         return None
-    return {"campo": nome, "sembra": certi + dubbi, "certezza": "alta" if certi else "dubbia"}
+    return {"campo": mostrato, "sembra": certi + dubbi, "certezza": "alta" if certi else "dubbia"}
+
+
+def _oltre_profondita(valore: Any, limite: int) -> bool:
+    """True se `valore` ha oggetti o liste annidati oltre `limite` livelli (visita iterativa, niente ricorsione)."""
+    pila = [(valore, 0)]
+    while pila:
+        v, livello = pila.pop()
+        if isinstance(v, dict):
+            figli = v.values()
+        elif isinstance(v, list):
+            figli = v
+        else:
+            continue
+        if livello >= limite:
+            return True
+        pila.extend((f, livello + 1) for f in figli)
+    return False
 
 
 def _e_intero(v: Any) -> bool:
