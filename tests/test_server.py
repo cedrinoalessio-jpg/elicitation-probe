@@ -990,6 +990,23 @@ def test_descrizione_identica_inglese_e_breve():
     assert len(d) <= 100 and d.endswith(".") and "elicitation" in d
 
 
+def test_server_json_solo_locale_senza_remotes():
+    server_json = json.loads((RADICE / "server.json").read_text(encoding="utf-8"))
+    assert "remotes" not in server_json
+    assert [p["identifier"] for p in server_json["packages"]] == ["elicitation-probe"]
+    assert server_json["packages"][0]["transport"] == {"type": "stdio"}
+    assert "alwaysdata" not in json.dumps(server_json)
+
+
+def test_readme_senza_servizio_ospitato():
+    readme = (RADICE / "README.md").read_text(encoding="utf-8")
+    assert "Hosted service" not in readme
+    assert "hosted" not in readme.lower()
+    assert "alwaysdata" not in readme
+    assert "--http" in readme and "your own HTTP deployment" in readme
+    assert "ELICITATION_PROBE_STATE_KEY" in readme
+
+
 def test_readme_documenta_le_variabili():
     readme = (RADICE / "README.md").read_text(encoding="utf-8")
     for v in ("ELICITATION_PROBE_MAX_TIMEOUT", "ELICITATION_PROBE_ALLOWED_HOSTS", "<!-- mcp-name:",

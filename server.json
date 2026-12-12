@@ -17,19 +17,5 @@
         "type": "stdio"
       }
     }
-  ],
-  "remotes": [
-    {
-      "type": "streamable-http",
-      "url": "https://grinchdevil86.alwaysdata.net/elicitation-probe/mcp",
-      "headers": [
-        {
-          "name": "Authorization",
-          "description": "Bearer <API key from https://grinchdevil86.alwaysdata.net/products/elicitation-probe>",
-          "isRequired": true,
-          "isSecret": true
-        }
-      ]
-    }
   ]
 }

@@ -57,7 +57,7 @@ is sent.
 |----------|---------|---------|
 | `ELICITATION_PROBE_MAX_TIMEOUT` | `300` | Upper bound, in seconds, for `timeout_secondi` in `prova_elicitazione`. At most `590`: the MCP SDK expires the sealed request state after 600 s, so higher values are capped to 590 with a warning in the result. Values below 1, not numeric or not finite fall back to the default (300). The lower bound is always 1 second. |
 | `ELICITATION_PROBE_ALLOWED_HOSTS` | empty | Only for `--http`. Comma-separated extra hosts accepted in the `Host`/`Origin` headers. An entry without a port (`mcp.example.com`) accepts both `mcp.example.com` and `mcp.example.com:<any port>`; an entry with a port (`mcp.example.com:8443`) accepts only that port. Do not write the default ports: with `mcp.example.com:443` a browser sends `Host: mcp.example.com` and `Origin: https://mcp.example.com` without the port, and those requests are rejected; write `mcp.example.com` (a warning is logged at startup for `:443` and `:80`). `https://` and `http://` origins are derived automatically: write hosts **without** a scheme (entries containing `://` are ignored with a warning in the log at startup). IPv6 addresses must be written in square brackets, e.g. `[2001:db8::1]` or `[2001:db8::1]:8443` (unbracketed ones are ignored with a warning). Empty means local only (`127.0.0.1`, `localhost`, `[::1]`). The server binds to `127.0.0.1` with DNS rebinding protection on, so behind a reverse proxy with a public domain you must list that domain here or requests are rejected. |
-| `ELICITATION_PROBE_STATE_KEY` | empty | Only for a hosted HTTP service on protocol 2026-07-28. Secret key (at least 32 bytes, e.g. 64 hex characters from `python -c "import secrets; print(secrets.token_hex(32))"`) used by the MCP SDK (`RequestStateSecurity`) to seal `request_state`. Set the same value in every process so a retried call can land on any of them. Several comma-separated keys form a rotation ring: the first seals, all of them open. Empty means a per-process key generated at startup: fine for stdio, but then **the hosted service must run in a single process** (one worker), otherwise a retry reaching another process is rejected. A key shorter than 32 bytes is ignored with an error in the log. |
+| `ELICITATION_PROBE_STATE_KEY` | empty | Only for your own HTTP deployment (`--http`) on protocol 2026-07-28. Secret key (at least 32 bytes, e.g. 64 hex characters from `python -c "import secrets; print(secrets.token_hex(32))"`) used by the MCP SDK (`RequestStateSecurity`) to seal `request_state`. Set the same value in every process so a retried call can land on any of them. Several comma-separated keys form a rotation ring: the first seals, all of them open. Empty means a per-process key generated at startup: fine for stdio, but then **your own HTTP deployment must run in a single process** (one worker), otherwise a retry reaching another process is rejected. A key shorter than 32 bytes is ignored with an error in the log. |
 
 ## Run it locally (free)
 
@@ -74,7 +74,8 @@ In Claude Desktop or Cursor, in the MCP servers configuration:
 ```
 
 You can also install it with `pip install elicitation-probe` and run `elicitation-probe` (stdio), or
-`elicitation-probe --http 8000` to serve streamable HTTP on `127.0.0.1:8000/mcp`. Behind a reverse proxy:
+`elicitation-probe --http 8000` to serve streamable HTTP on `127.0.0.1:8000/mcp`, on your own machine or
+behind your own reverse proxy:
 
 ```bash
 ELICITATION_PROBE_ALLOWED_HOSTS=mcp.example.com ELICITATION_PROBE_MAX_TIMEOUT=30 elicitation-probe --http 8000
