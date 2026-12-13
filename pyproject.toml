@@ -1,6 +1,6 @@
 [project]
 name = "elicitation-probe"
-version = "0.1.0"
+version = "0.1.1"
 description = "Test bench for MCP elicitation: checks client support, probes real requests, validates schemas."
 readme = "README.md"
 license = "MIT"
