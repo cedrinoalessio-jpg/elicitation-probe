@@ -136,6 +136,59 @@ def test_client_vero_moderno_senza_capacita():
     assert p["inviata"] is False and "did not declare" in p["errore"]
 
 
+# --- avviso sul cancel troppo veloce (client non interattivo) ---
+
+def _ha_avviso_cancel_veloce(r):
+    return any("too fast for a person" in a for a in r["avvisi"])
+
+
+def test_client_vero_legacy_cancel_veloce_avvisa():
+    r = _chiama("prova_elicitazione", {"messaggio": "Confermi?"}, mode="legacy",
+                elicitation_callback=_rispondi("cancel"))
+    assert r["esito"] == "cancel" and r["errore"] is None and r["tipo_errore"] is None
+    assert r["secondi"] < 1 and _ha_avviso_cancel_veloce(r)
+    assert any("claude -p" in a for a in r["avvisi"])
+
+
+def test_client_vero_moderno_cancel_veloce_avvisa():
+    r = _chiama("prova_elicitazione", {"messaggio": "Confermi?"}, elicitation_callback=_rispondi("cancel"))
+    assert r["modalita_elicitazione"] == "InputRequiredResult (2026-07-28)"
+    assert r["esito"] == "cancel" and r["errore"] is None and r["tipo_errore"] is None
+    assert r["secondi"] < 1 and _ha_avviso_cancel_veloce(r)
+
+
+def test_client_vero_cancel_lento_non_avvisa():
+    for opzioni in ({"mode": "legacy"}, {}):
+        r = _chiama("prova_elicitazione", {"messaggio": "Confermi?", "timeout_secondi": 10},
+                    elicitation_callback=_rispondi("cancel", attesa=1.1), **opzioni)
+        assert r["esito"] == "cancel" and r["secondi"] >= 1
+        assert not _ha_avviso_cancel_veloce(r)
+
+
+def test_client_vero_accept_e_decline_veloci_non_avvisano():
+    for opzioni in ({"mode": "legacy"}, {}):
+        a = _chiama("prova_elicitazione", {"messaggio": "Confermi?"},
+                    elicitation_callback=_rispondi("accept", {"conferma": True}), **opzioni)
+        d = _chiama("prova_elicitazione", {"messaggio": "Confermi?"},
+                    elicitation_callback=_rispondi("decline"), **opzioni)
+        assert a["esito"] == "accept" and d["esito"] == "decline"
+        assert a["secondi"] < 1 and d["secondi"] < 1
+        assert not _ha_avviso_cancel_veloce(a) and not _ha_avviso_cancel_veloce(d)
+
+
+def test_avviso_cancel_veloce_senza_secondi_o_al_limite():
+    from elicitation_probe.server import CANCEL_TROPPO_VELOCE, _avvisa_cancel_veloce
+    for secondi, esito in ((None, "cancel"), (CANCEL_TROPPO_VELOCE, "cancel"), (0.01, "timeout"),
+                           (0.01, "errore")):
+        base = {"esito": esito, "secondi": secondi, "avvisi": [], "errore": None, "tipo_errore": None}
+        _avvisa_cancel_veloce(base)
+        assert base["avvisi"] == [] and base["esito"] == esito
+    base = {"esito": "cancel", "secondi": 0.006, "avvisi": [], "errore": None, "tipo_errore": None}
+    _avvisa_cancel_veloce(base)
+    assert len(base["avvisi"]) == 1 and "0.006 s" in base["avvisi"][0]
+    assert base["esito"] == "cancel" and base["errore"] is None and base["tipo_errore"] is None
+
+
 def test_client_vero_altri_strumenti():
     v = _chiama("valida_schema", {"schema": {"type": "object", "properties": {"api_key": {"type": "string"}}}})
     assert v["sconsigliato"] is True

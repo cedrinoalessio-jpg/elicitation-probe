@@ -67,6 +67,9 @@ TIMEOUT_DEFAULT = 10.0
 TIMEOUT_MAX_DEFAULT = 300.0
 # L'SDK fa scadere lo stato sigillato (requestState) dopo 600 s: il tetto resta sotto, con un margine.
 TIMEOUT_MAX_LIMITE = 590.0
+# Un cancel arrivato prima di questa soglia (secondi) e' troppo veloce per una persona: il client ha
+# probabilmente annullato da solo, senza mostrare il modulo (es. `claude -p` senza hook Elicitation).
+CANCEL_TROPPO_VELOCE = 1.0
 MESSAGGIO_MAX = 1000
 # Etichetta fissa davanti a ogni messaggio di prova: l'utente vede che e' una prova, non una richiesta vera.
 ETICHETTA_PROVA = "[elicitation-probe TEST] "
@@ -382,6 +385,19 @@ def _controlla_contenuto_prova(base: dict[str, Any]) -> None:
             base["errore"] = f"The client accepted but the content does not match the schema: {getattr(exc, 'message', exc)}"
 
 
+def _avvisa_cancel_veloce(base: dict[str, Any]) -> None:
+    """Aggiunge un avviso se il client ha annullato troppo in fretta perche' una persona abbia visto il modulo.
+    Non cambia esito, errore o tipo_errore."""
+    secondi = base.get("secondi")
+    if base.get("esito") != "cancel" or not isinstance(secondi, (int, float)) or secondi >= CANCEL_TROPPO_VELOCE:
+        return
+    base["avvisi"].append(
+        f"The client cancelled after {secondi:g} s, too fast for a person: the client most likely cancelled on "
+        "its own without showing the form (for example a non-interactive or headless client such as `claude -p`, "
+        "which cancels every elicitation unless an Elicitation hook answers it). Run the test in an interactive "
+        "session to see the form.")
+
+
 def _e_validazione_pydantic(exc: BaseException) -> bool:
     return any(c.__name__ == "ValidationError" and c.__module__.startswith("pydantic") for c in type(exc).__mro__)
 
@@ -509,6 +525,7 @@ async def _prova_input_required(ctx: Any, base: dict[str, Any], mostrato: str,
     base["esito"] = risposta.action
     base["contenuto"] = risposta.content
     _controlla_contenuto_prova(base)
+    _avvisa_cancel_veloce(base)
     return base
 
 
@@ -532,6 +549,7 @@ async def prova_elicitazione(
     On protocol revisions up to 2025-11-25 the server sends an elicitation/create request and stops waiting
     at the timeout. On 2026-07-28 the server cannot send requests: the tool returns an InputRequiredResult
     with the question, the client answers and retries the call, and a late answer is reported as timeout.
+    A cancel in less than 1 s adds a warning: no person likely saw the form (e.g. a non-interactive client).
     Nothing is sent if the client did not declare form elicitation."""
     timeout, avvisi = _normalizza_timeout(timeout_secondi)
     base: dict[str, Any] = {"messaggio": messaggio, "messaggio_mostrato": None, "timeout_secondi": timeout,
@@ -605,6 +623,7 @@ async def prova_elicitazione(
     base["esito"] = getattr(risultato, "action", None)
     base["contenuto"] = getattr(risultato, "content", None)
     _controlla_contenuto_prova(base)
+    _avvisa_cancel_veloce(base)
     return base
 
 
